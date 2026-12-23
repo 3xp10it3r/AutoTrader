@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "autotrader"
+version = "0.1.0"
+description = "Deterministic Indian Options AutoTrader for Zerodha Kite with an Antigravity MCP & plugin control plane"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.optional-dependencies]
+kite = [
+    "kiteconnect>=5.0.1",
+    "websocket-client>=1.7.0",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+autotrader = "autotrader.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

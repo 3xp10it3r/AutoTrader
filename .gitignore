@@ -1,0 +1,27 @@
+# Environment & secrets (NEVER commit)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Runtime state, databases, audit logs, cached instruments
+data/
+logs/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Python build/cache artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.venv/
+venv/
+.coverage
+htmlcov/

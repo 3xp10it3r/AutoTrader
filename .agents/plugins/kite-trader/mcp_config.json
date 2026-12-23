@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "autotrader": {
+      "command": "python3",
+      "args": [
+        "-c",
+        "import os, pathlib, sys; p = pathlib.Path(os.environ.get('PLUGIN_ROOT', '.')).resolve(); root = p.parents[2] if p.name == 'kite-trader' else p; sys.path.insert(0, str(root / 'src')); from autotrader.mcp.server import main; main()"
+      ]
+    }
+  }
+}
