@@ -38,13 +38,13 @@ class RegimeVRPPortfolioStrategy(BaseOptionsStrategy):
     def __init__(self, **kwargs: Any) -> None:
         kwargs["product"] = ProductType.NRML
         super().__init__(**kwargs)
-        self.min_short_vol_vrp = float(self.params.get("min_short_vol_vrp", 0.015))
+        self.min_short_vol_vrp = float(self.params.get("min_short_vol_vrp", 0.010))
         self.calendar_min_backwardation = float(self.params.get("calendar_min_backwardation", 0.012))
 
         vrp_params = dict(self.params.get("vrp_params", {}))
         vrp_params.setdefault("min_vrp", self.min_short_vol_vrp)
         vrp_params.setdefault("prefer_round_strikes", True)
-        vrp_params.setdefault("allow_pre_expiry_slot", True)
+        vrp_params.setdefault("allow_pre_expiry_slot", False)
 
         cal_params = dict(self.params.get("calendar_params", {}))
         cal_params.setdefault("min_backwardation", self.calendar_min_backwardation)
@@ -62,6 +62,11 @@ class RegimeVRPPortfolioStrategy(BaseOptionsStrategy):
         # Re-tag sub-strategies to emit intents under the router's strategy_name
         self._vrp_strat.name = self.name
         self._cal_strat.name = self.name
+
+    def set_participant_oi_feed(self, feed: Any) -> None:
+        super().set_participant_oi_feed(feed)
+        self._vrp_strat.set_participant_oi_feed(feed)
+        self._cal_strat.set_participant_oi_feed(feed)
 
     def reset_session(self) -> None:
         self._vrp_strat.reset_session()
@@ -113,21 +118,21 @@ class RegimeVRPPortfolioStrategy(BaseOptionsStrategy):
         self._vrp_strat._update_daily_history(bar)
         self._cal_strat._update_daily_history(bar)
 
-        surf = compute_surface_metrics(chain, self._vrp_strat._daily_ohlc)
-        true_vrp = surf.true_vrp
+        surf = compute_surface_metrics(chain, self._vrp_strat._daily_ohlc, vix_decimal=bar.iv)
+        eff_vrp = surf.blended_vrp if surf.blended_vrp is not None else surf.true_vrp
         backwardation = -surf.term_slope if surf.term_slope is not None else 0.0
 
-        # Regime 1: Genuine positive True Weekly VRP -> short-vol defined-risk spread
-        if true_vrp is not None and true_vrp >= self.min_short_vol_vrp:
+        # Regime 1: Genuine positive Weekly VRP -> short-vol defined-risk spread
+        if eff_vrp is not None and eff_vrp >= self.min_short_vol_vrp:
             intents = self._vrp_strat.evaluate(bar, chain, [])
             for intent in intents:
                 intent.metadata["sub_strategy"] = "vrp"
             if intents:
                 return intents
 
-        # Regime 2: Inverted/low True VRP + steep near-vs-next IV backwardation -> long-vega calendar
+        # Regime 2: Inverted/low VRP + steep near-vs-next IV backwardation -> long-vega calendar
         if (
-            (true_vrp is None or true_vrp < self.min_short_vol_vrp)
+            (eff_vrp is None or eff_vrp < self.min_short_vol_vrp)
             and backwardation >= self.calendar_min_backwardation
         ):
             intents = self._cal_strat.evaluate(bar, chain, [])

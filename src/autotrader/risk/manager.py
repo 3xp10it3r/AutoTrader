@@ -152,10 +152,16 @@ class RiskManager:
                 f"Max trades per day reached ({trades_today}/{self.cfg.risk.max_trades_per_day})."
             )
 
-        max_risk_per_trade = self.cfg.effective_max_risk_per_trade()
-        if intent.max_defined_loss_inr > max_risk_per_trade:
+        max_tail_wing = self.cfg.effective_max_tail_wing_loss()
+        if intent.max_defined_loss_inr > max_tail_wing:
             violations.append(
-                f"Defined max loss {intent.max_defined_loss_inr:.2f} INR exceeds cap {max_risk_per_trade:.2f} INR."
+                f"Defined max loss {intent.max_defined_loss_inr:.2f} INR exceeds tail-wing cap {max_tail_wing:.2f} INR."
+            )
+
+        max_sl_per_trade = self.cfg.effective_max_stop_loss_per_trade()
+        if intent.stop_loss_inr > 0 and intent.stop_loss_inr > max_sl_per_trade:
+            violations.append(
+                f"Strategy stop-loss {intent.stop_loss_inr:.2f} INR exceeds per-trade SL cap {max_sl_per_trade:.2f} INR."
             )
 
         for leg in intent.legs:

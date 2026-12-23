@@ -19,6 +19,7 @@ class GeneralConfig:
     db_path: Path = Path("data/autotrader.db")
     audit_log_path: Path = Path("logs/audit.jsonl")
     instruments_cache_path: Path = Path("data/instruments_cache.csv")
+    participant_oi_csv_path: Path = Path("data/nse_participant_oi_2024_2026.csv")
     timezone: str = "Asia/Kolkata"
 
 
@@ -31,25 +32,29 @@ class MarketConfig:
     market_open: str = "09:15"
     entry_start: str = "09:25"
     entry_cutoff: str = "14:15"
-    square_off_time: str = "15:12"
-    market_close: str = "15:30"
+    square_off_time: str = "15:15"
+    market_close: str = "15:45"
 
 
 @dataclass
 class CapitalConfig:
     initial_capital: float = 200_000.0
-    max_risk_per_trade_pct: float = 1.5
+    max_risk_per_trade_pct: float = 18.0
+    max_stop_loss_per_trade_pct: float = 4.0
+    max_tail_wing_loss_pct: float = 18.0
     max_daily_loss_pct: float = 2.5
 
 
 @dataclass
 class RiskConfig:
     max_daily_loss_inr: float = 5_000.0
-    max_risk_per_trade_inr: float = 12_000.0
+    max_risk_per_trade_inr: float = 36_000.0
+    max_stop_loss_per_trade_inr: float = 8_000.0
+    max_tail_wing_loss_inr: float = 36_000.0
     max_order_value_inr: float = 150_000.0
-    max_lots_per_trade: int = 2
-    max_open_positions: int = 1
-    max_trades_per_day: int = 3
+    max_lots_per_trade: int = 3
+    max_open_positions: int = 2
+    max_trades_per_day: int = 4
     require_defined_risk: bool = True
     max_bid_ask_spread_pct: float = 3.5
     max_orders_per_second: int = 5
@@ -63,9 +68,9 @@ class RiskConfig:
 
 @dataclass
 class StrategyConfig:
-    name: str = "iron_condor"
+    name: str = "multi_sleeve_portfolio"
     lots: int = 1
-    product: str = "MIS"
+    product: str = "NRML"
     params: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def params_for(self, strategy_name: str | None = None) -> dict[str, Any]:
@@ -113,8 +118,16 @@ class AppConfig:
         return min(pct_cap, self.risk.max_daily_loss_inr)
 
     def effective_max_risk_per_trade(self) -> float:
-        pct_cap = self.capital.initial_capital * (self.capital.max_risk_per_trade_pct / 100.0)
-        return min(pct_cap, self.risk.max_risk_per_trade_inr)
+        """Structural tail-wing cap per position (backward-compatible alias for tail-wing cap)."""
+        return self.effective_max_tail_wing_loss()
+
+    def effective_max_tail_wing_loss(self) -> float:
+        pct_cap = self.capital.initial_capital * (self.capital.max_tail_wing_loss_pct / 100.0)
+        return min(pct_cap, self.risk.max_tail_wing_loss_inr)
+
+    def effective_max_stop_loss_per_trade(self) -> float:
+        pct_cap = self.capital.initial_capital * (self.capital.max_stop_loss_per_trade_pct / 100.0)
+        return min(pct_cap, self.risk.max_stop_loss_per_trade_inr)
 
     def validate_live_interlocks(self) -> list[str]:
         """Return a list of blocking errors if LIVE trading is not safely configured."""
@@ -202,6 +215,9 @@ def load_config(
         instruments_cache_path=_resolve_path(
             repo_root, gen_raw.get("instruments_cache_path", "data/instruments_cache.csv")
         ),
+        participant_oi_csv_path=_resolve_path(
+            repo_root, gen_raw.get("participant_oi_csv_path", "data/nse_participant_oi_2024_2026.csv")
+        ),
         timezone=gen_raw.get("timezone", "Asia/Kolkata"),
     )
 
@@ -214,27 +230,33 @@ def load_config(
         market_open=mkt_raw.get("market_open", "09:15"),
         entry_start=mkt_raw.get("entry_start", "09:25"),
         entry_cutoff=mkt_raw.get("entry_cutoff", "14:15"),
-        square_off_time=mkt_raw.get("square_off_time", "15:12"),
-        market_close=mkt_raw.get("market_close", "15:30"),
+        square_off_time=mkt_raw.get("square_off_time", "15:15"),
+        market_close=mkt_raw.get("market_close", "15:45"),
     )
 
     cap_raw = data.get("capital", {})
+    legacy_risk_pct = float(cap_raw.get("max_risk_per_trade_pct", 18.0))
     capital = CapitalConfig(
         initial_capital=float(cap_raw.get("initial_capital", 200_000.0)),
-        max_risk_per_trade_pct=float(cap_raw.get("max_risk_per_trade_pct", 1.5)),
+        max_risk_per_trade_pct=legacy_risk_pct,
+        max_stop_loss_per_trade_pct=float(cap_raw.get("max_stop_loss_per_trade_pct", 4.0)),
+        max_tail_wing_loss_pct=float(cap_raw.get("max_tail_wing_loss_pct", legacy_risk_pct)),
         max_daily_loss_pct=float(cap_raw.get("max_daily_loss_pct", 2.5)),
     )
 
     risk_raw = data.get("risk", {})
+    legacy_risk_inr = float(risk_raw.get("max_risk_per_trade_inr", 36_000.0))
     risk = RiskConfig(
         max_daily_loss_inr=float(risk_raw.get("max_daily_loss_inr", 5_000.0)),
-        max_risk_per_trade_inr=float(risk_raw.get("max_risk_per_trade_inr", 3_000.0)),
+        max_risk_per_trade_inr=legacy_risk_inr,
+        max_stop_loss_per_trade_inr=float(risk_raw.get("max_stop_loss_per_trade_inr", 8_000.0)),
+        max_tail_wing_loss_inr=float(risk_raw.get("max_tail_wing_loss_inr", legacy_risk_inr)),
         max_order_value_inr=float(risk_raw.get("max_order_value_inr", 150_000.0)),
-        max_lots_per_trade=int(risk_raw.get("max_lots_per_trade", 2)),
-        max_open_positions=int(risk_raw.get("max_open_positions", 1)),
-        max_trades_per_day=int(risk_raw.get("max_trades_per_day", 3)),
+        max_lots_per_trade=int(risk_raw.get("max_lots_per_trade", 3)),
+        max_open_positions=int(risk_raw.get("max_open_positions", 2)),
+        max_trades_per_day=int(risk_raw.get("max_trades_per_day", 4)),
         require_defined_risk=bool(risk_raw.get("require_defined_risk", True)),
-        max_bid_ask_spread_pct=float(risk_raw.get("max_bid_ask_spread_pct", 2.5)),
+        max_bid_ask_spread_pct=float(risk_raw.get("max_bid_ask_spread_pct", 3.5)),
         max_orders_per_second=int(risk_raw.get("max_orders_per_second", 5)),
         max_orders_per_minute=int(risk_raw.get("max_orders_per_minute", 120)),
         limit_price_buffer_pct=float(risk_raw.get("limit_price_buffer_pct", 0.75)),
@@ -249,9 +271,9 @@ def load_config(
         k: v for k, v in strat_raw.items() if isinstance(v, dict)
     }
     strategy = StrategyConfig(
-        name=strat_raw.get("name", "iron_condor"),
+        name=strat_raw.get("name", "multi_sleeve_portfolio"),
         lots=int(strat_raw.get("lots", 1)),
-        product=strat_raw.get("product", "MIS"),
+        product=strat_raw.get("product", "NRML"),
         params=strat_params,
     )
 

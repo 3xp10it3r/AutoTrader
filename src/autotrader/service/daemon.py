@@ -165,6 +165,22 @@ class AutoTraderDaemon:
 
         if daily_bars:
             self.strategy.warmup(daily_bars)
+
+        # 3. Attach strictly causal T-1 official NSE Participant-Wise OI feed (auto-sync recent in live/recorder)
+        try:
+            from autotrader.data.oi_analytics import ParticipantOIFeed
+
+            oi_feed = ParticipantOIFeed(csv_path=self.cfg.general.participant_oi_csv_path)
+            if isinstance(self.broker, KiteLiveBroker):
+                try:
+                    oi_feed.sync_recent()
+                except Exception:  # noqa: BLE001
+                    pass
+            if len(oi_feed) > 0:
+                self.strategy.set_participant_oi_feed(oi_feed)
+        except Exception:  # noqa: BLE001
+            pass
+
         return len(daily_bars)
 
     def request_stop(self, *_args: Any) -> None:
@@ -264,7 +280,9 @@ class AutoTraderDaemon:
 
         self.strategy.reset_session()
         self._candle_agg.reset()
-        market_close = parse_hhmm(self.cfg.market.market_close)
+        from autotrader.data.instruments import exchange_fno_close_time
+
+        configured_close = parse_hhmm(self.cfg.market.market_close)
         cycles = 0
         recorded_rows = 0
 
@@ -272,7 +290,8 @@ class AutoTraderDaemon:
             if max_cycles is not None and cycles >= max_cycles:
                 break
             now = datetime.now(IST)
-            if max_cycles is None and now.time().replace(second=0, microsecond=0) > market_close:
+            effective_close = max(configured_close, exchange_fno_close_time(now.date()))
+            if max_cycles is None and now.time().replace(second=0, microsecond=0) > effective_close:
                 break
 
             req_exps = {leg.contract.expiry for s in self.engine.open_structures for leg in s.legs}
@@ -281,6 +300,21 @@ class AutoTraderDaemon:
             live_vix = reader.last_vix if reader.last_vix > 0 else (chain.atm_iv() or 0.14)
             if self._recorder is not None:
                 recorded_rows += self._recorder.record(chain, vix=live_vix)
+
+            if self.ledger.is_kill_switch_active():
+                if self.engine.open_structures:
+                    self.engine.emergency_flatten_all(chain=chain, now=now)
+                break
+
+            daily = self.ledger.daily_summary(now.date())
+            open_mtm = sum(s.mark_to_market(chain) for s in self.engine.open_structures)
+            if self.engine.open_structures and (
+                daily["net_pnl_inr"] + open_mtm <= -self.cfg.effective_max_daily_loss()
+            ):
+                self.engine.emergency_flatten_all(
+                    chain=chain, reason="DAILY_LOSS_CIRCUIT_BREAKER", now=now
+                )
+                break
 
             atm_strike = chain.nearest_strike(chain.spot_price)
             atm_q = next((q for (k, _), q in chain.quotes.items() if k == atm_strike), None)
@@ -311,9 +345,10 @@ class AutoTraderDaemon:
         """Run continuous live loop on a whitelisted static-IP host during IST market hours.
 
         Includes:
-        - Automatic 60-day historical OHLCV + India VIX warmup on startup.
+        - Automatic 60-day historical OHLCV + India VIX + T-1 NSE Participant OI warmup on startup.
         - Optional KiteTicker WebSocket streaming with seamless REST fallback.
         - Multi-expiry option chain fetching (near + next weekly + open structures' expiries).
+        - Calendar-aware SEBI CAS 2.0 F&O close monitoring (15:45 IST from Dec 7, 2026).
         - True live `NSE:INDIA VIX` & real intraday OHLCV candle aggregation.
         - Live multi-expiry quote recording + persistent SQLite strategy state.
         """
@@ -336,7 +371,9 @@ class AutoTraderDaemon:
             )
             ticker.start()
 
-        market_close = parse_hhmm(self.cfg.market.market_close)
+        from autotrader.data.instruments import exchange_fno_close_time
+
+        configured_close = parse_hhmm(self.cfg.market.market_close)
         cycles = 0
         recorded_rows = 0
 
@@ -345,7 +382,8 @@ class AutoTraderDaemon:
                 if max_cycles is not None and cycles >= max_cycles:
                     break
                 now = datetime.now(IST)
-                if now.time().replace(second=0, microsecond=0) > market_close:
+                effective_close = max(configured_close, exchange_fno_close_time(now.date()))
+                if now.time().replace(second=0, microsecond=0) > effective_close:
                     break
 
                 req_exps = {

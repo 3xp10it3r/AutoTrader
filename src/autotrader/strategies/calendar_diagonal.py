@@ -52,15 +52,19 @@ class CalendarDiagonalStrategy(BaseOptionsStrategy):
     def __init__(self, **kwargs: Any) -> None:
         kwargs["product"] = ProductType.NRML
         super().__init__(**kwargs)
-        self.option_type = OptionType(str(self.params.get("option_type", "PE")).upper())
+        self.option_type = OptionType(str(self.params.get("option_type", "CE")).upper())
         self.min_backwardation = float(self.params.get("min_backwardation", 0.008))  # Near IV - Next IV >= +0.8 vol pts
         self.max_vix = float(self.params.get("max_vix", 0.25))
         self.min_near_dte = float(self.params.get("min_near_dte", 1.5))
         self.max_near_dte = float(self.params.get("max_near_dte", 7.5))
+        self.min_debit_pct = float(self.params.get("min_debit_pct", 0.0010))
+        self.max_debit_pct = float(self.params.get("max_debit_pct", 0.0180))
         self.target_profit_pct = float(self.params.get("target_profit_pct", 0.28))
-        self.stop_loss_pct = float(self.params.get("stop_loss_pct", 0.30))
+        self.stop_loss_pct = float(self.params.get("stop_loss_pct", 0.32))
         self.max_spot_drift_pct = float(self.params.get("max_spot_drift_pct", 0.018))
         self.round_step = float(self.params.get("round_step", 100.0))
+        self.use_participant_oi_veto = bool(self.params.get("use_participant_oi_veto", True))
+        self.fii_pcr_z_veto = float(self.params.get("fii_pcr_z_veto", 2.0))
         self.exit_before_weekend = bool(self.params.get("exit_before_weekend", False))
         self.t_minus_1_exit_time = parse_hhmm(str(self.params.get("t_minus_1_exit_time", "14:45")))
 
@@ -139,6 +143,7 @@ class CalendarDiagonalStrategy(BaseOptionsStrategy):
         my_open = [s for s in open_structures if s.strategy_name == self.name]
         for structure in my_open:
             mtm = structure.mark_to_market(chain)
+            worst_mtm = structure.worst_intrabar_mtm(chain)
             anchor = float(structure.metadata.get("anchor_strike", bar.close))
             drift_pct = abs(bar.close - anchor) / max(1.0, anchor)
 
@@ -148,13 +153,13 @@ class CalendarDiagonalStrategy(BaseOptionsStrategy):
                 )
             elif self.exit_before_weekend and ts_day.weekday() == 4 and t_hhmm >= parse_hhmm("14:30"):
                 intents.append(self.build_exit_intent(structure, chain, "PRE_WEEKEND_EXIT"))
+            elif structure.stop_loss_inr > 0 and worst_mtm <= -structure.stop_loss_inr:
+                intents.append(
+                    self.build_exit_intent(structure, chain, f"STOP_LOSS_HIT (worst={worst_mtm:.1f})")
+                )
             elif structure.target_pnl_inr > 0 and mtm >= structure.target_pnl_inr:
                 intents.append(
                     self.build_exit_intent(structure, chain, f"TARGET_HIT (MTM={mtm:.1f})")
-                )
-            elif structure.stop_loss_inr > 0 and mtm <= -structure.stop_loss_inr:
-                intents.append(
-                    self.build_exit_intent(structure, chain, f"STOP_LOSS_HIT (MTM={mtm:.1f})")
                 )
             elif drift_pct >= self.max_spot_drift_pct:
                 intents.append(
@@ -177,6 +182,15 @@ class CalendarDiagonalStrategy(BaseOptionsStrategy):
         if bar.iv > self.max_vix:
             return intents
 
+        if self.use_participant_oi_veto and self._participant_oi_feed is not None:
+            allowed, _ = self._participant_oi_feed.check_vol_explosion_veto(
+                ts_day,
+                fii_pcr_z_cap=self.fii_pcr_z_veto,
+                cli_opt_z_cap=None,
+            )
+            if not allowed:
+                return intents
+
         next_exps = sorted(e for e in chain.secondary_chains if e > chain.expiry)
         if not next_exps:
             return intents
@@ -190,19 +204,22 @@ class CalendarDiagonalStrategy(BaseOptionsStrategy):
         if backwardation < self.min_backwardation:
             return intents
 
-        # 4. Select liquid 100-multiple ATM strike present in BOTH near and next expiry chains
+        # 4. Select liquid round ATM strike present in BOTH near and next expiry chains
         ref = chain.forward_price if chain.forward_price > 0 else bar.close
-        target_k = round(ref / self.round_step) * self.round_step
+        step = self.round_step if self.round_step > 0 else 100.0
+        target_k = round(ref / step) * step
         near_k = chain.nearest_strike(target_k)
         near_q = chain.get_quote(near_k, self.option_type)
         far_q = far_chain.get_quote(near_k, self.option_type)
         if near_q is None or far_q is None:
             return intents
-        if near_q.ltp < 15.0 or far_q.ltp <= near_q.ltp:
+        if near_q.ltp < 12.0 or far_q.ltp <= near_q.ltp:
             return intents
 
         net_debit = far_q.ask - near_q.bid
-        if net_debit < 25.0 or net_debit > 350.0:
+        min_debit = max(15.0, bar.close * self.min_debit_pct)
+        max_debit = max(350.0, bar.close * self.max_debit_pct)
+        if net_debit < min_debit or net_debit > max_debit:
             return intents
 
         qty = self.lots * near_q.contract.lot_size

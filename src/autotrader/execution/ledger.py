@@ -101,6 +101,24 @@ class TradeLedger:
                 details_json TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS execution_shortfall (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                intent_id TEXT NOT NULL,
+                client_tag TEXT NOT NULL,
+                tradingsymbol TEXT NOT NULL,
+                side TEXT NOT NULL,
+                quantity INTEGER NOT NULL,
+                signal_ts TEXT NOT NULL,
+                sent_ts TEXT NOT NULL,
+                fill_ts TEXT NOT NULL,
+                latency_ms REAL NOT NULL,
+                decision_mid_price REAL NOT NULL,
+                fill_price REAL NOT NULL,
+                shortfall_bps REAL NOT NULL,
+                slippage_inr REAL NOT NULL,
+                created_at TEXT NOT NULL
+            );
             """
         )
         self._conn.commit()
@@ -167,6 +185,89 @@ class TradeLedger:
             ),
         )
         self._conn.commit()
+
+    def record_execution_shortfall(
+        self,
+        *,
+        intent_id: str,
+        client_tag: str,
+        tradingsymbol: str,
+        side: Side,
+        quantity: int,
+        signal_ts: datetime,
+        sent_ts: datetime,
+        fill_ts: datetime,
+        decision_mid_price: float,
+        fill_price: float,
+    ) -> dict[str, float]:
+        """Record QISM 4-timestamp Implementation Shortfall (positive bps/INR = adverse slippage)."""
+        mid = max(0.05, float(decision_mid_price))
+        adverse_pts = (fill_price - mid) if side == Side.BUY else (mid - fill_price)
+        shortfall_bps = round((adverse_pts / mid) * 10_000.0, 2)
+        slippage_inr = round(adverse_pts * max(0, int(quantity)), 2)
+        latency_ms = round(max(0.0, (fill_ts - sent_ts).total_seconds() * 1000.0), 2)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        self._conn.execute(
+            """
+            INSERT INTO execution_shortfall (
+                intent_id, client_tag, tradingsymbol, side, quantity,
+                signal_ts, sent_ts, fill_ts, latency_ms,
+                decision_mid_price, fill_price, shortfall_bps, slippage_inr, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                intent_id,
+                client_tag,
+                tradingsymbol,
+                side.value,
+                int(quantity),
+                signal_ts.isoformat(),
+                sent_ts.isoformat(),
+                fill_ts.isoformat(),
+                latency_ms,
+                round(mid, 4),
+                round(float(fill_price), 4),
+                shortfall_bps,
+                slippage_inr,
+                now_iso,
+            ),
+        )
+        self._conn.commit()
+        return {"shortfall_bps": shortfall_bps, "slippage_inr": slippage_inr, "latency_ms": latency_ms}
+
+    def execution_shortfall_summary(self, limit: int = 200) -> dict[str, Any]:
+        """Aggregate live/paper implementation shortfall telemetry for Paper-to-Live Gate 3."""
+        rows = self._conn.execute(
+            "SELECT * FROM execution_shortfall ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+        if not rows:
+            return {
+                "num_legs": 0,
+                "mean_shortfall_bps": 0.0,
+                "median_shortfall_bps": 0.0,
+                "p95_shortfall_bps": 0.0,
+                "total_slippage_inr": 0.0,
+                "mean_latency_ms": 0.0,
+                "gate_under_30_bps": True,
+                "recent": [],
+            }
+        bps_vals = sorted(float(r["shortfall_bps"]) for r in rows)
+        n = len(bps_vals)
+        mean_bps = sum(bps_vals) / n
+        med_bps = bps_vals[n // 2]
+        p95_bps = bps_vals[min(n - 1, int(0.95 * n))]
+        tot_inr = sum(float(r["slippage_inr"]) for r in rows)
+        mean_lat = sum(float(r["latency_ms"]) for r in rows) / n
+        return {
+            "num_legs": n,
+            "mean_shortfall_bps": round(mean_bps, 2),
+            "median_shortfall_bps": round(med_bps, 2),
+            "p95_shortfall_bps": round(p95_bps, 2),
+            "total_slippage_inr": round(tot_inr, 2),
+            "mean_latency_ms": round(mean_lat, 2),
+            "gate_under_30_bps": mean_bps <= 30.0,
+            "recent": [dict(r) for r in rows[:15]],
+        }
 
     def recent_orders(self, limit: int = 25) -> list[dict[str, Any]]:
         rows = self._conn.execute(

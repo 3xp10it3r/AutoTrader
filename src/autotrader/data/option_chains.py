@@ -237,8 +237,11 @@ def download_hf_option_chains(
         if td < min_day or td > max_day or c is None:
             continue
         dt = ts_val.astimezone(IST)
-        # Exclude NSE pre-open call auction (< 09:15) and post-close (>= 15:30) indicative prints
-        if dt.time() < dt_time(9, 15) or dt.time() >= dt_time(15, 30):
+        # Exclude NSE pre-open call auction (< 09:15) and post-close indicative prints
+        # Calendar-aware for SEBI CAS 2.0 F&O extension (15:30 -> 15:40 Aug 2026 -> 15:45 Dec 7, 2026)
+        from autotrader.data.instruments import exchange_fno_close_time
+
+        if dt.time() < dt_time(9, 15) or dt.time() >= exchange_fno_close_time(dt.date()):
             continue
         bucket_min = (dt.minute // bar_minutes) * bar_minutes
         bucket_ts = dt.replace(minute=bucket_min, second=0, microsecond=0)

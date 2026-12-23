@@ -37,9 +37,9 @@ A safety-first, fully automated Indian options trading framework for **Zerodha K
    - Defined-risk check (`require_defined_risk = true`) blocks all naked short options (supporting verticals, condors, iron flies, and forward-covered calendars/diagonals).
    - Daily loss circuit breaker (`max_daily_loss_inr` & `max_daily_loss_pct`), per-trade max risk cap, max lots, max open positions, max trades/day, bid-ask spread liquidity filter, ex-ante macro event blackouts, pre-trade Kite `POST /margins/basket` check, and automatic exchange quantity-freeze slicing.
    - Places exchange-resting disaster `SL-L` buyback orders on short legs in `LIVE` mode (protecting against VPS disconnects) and escalates emergency rollbacks to SEBI-protected `MARKET` (`market_protection = -1`) if limits stall.
-   - Auto square-off at **15:12 IST** (and mandatory **T-1** exit on calendar spreads before near-leg expiry per SEBI Feb 2025/2026 expiry-day calendar margin rules).
-4. **SEBI April 2026 Retail Algo Compliance & Honest Quant Core**:
-   - **Black-76 pricing off put-call-parity synthetic forward** (`F = K + e^(rT)(C - P)`), **Yang-Zhang (2000) OHLC realized volatility**, multi-expiry option surfaces, round-strike (100/500-multiple) liquidity selection, NSE OI/GEX/Participant-Wise FII-DII analytics, and automatic 60-day startup historical warmup.
+   - Auto square-off at **15:15 IST** (ahead of Zerodha's `15:26` F&O MIS square-off), calendar-aware **SEBI CAS 2.0 `15:45 IST` continuous F&O monitoring** (effective Dec 7, 2026), and mandatory holiday-safe **T-1** exit on calendar/diagonal spreads before near-leg expiry.
+4. **SEBI April 2026 Retail Algo Compliance & Deep-Research Quant Core**:
+   - **Black-76 pricing off put-call-parity synthetic forward** (`F = K + e^(rT)(C - P)`), zero-parameter **Blended Vol Forecast (`0.5*VIX + 0.5*EWMA94`)**, **Yang-Zhang OHLC RV**, `% of spot` wide protective wings (`2.0%`), multi-expiry surfaces, round-strike (100/500-multiple) liquidity selection, **strictly causal `T-1` official NSE Participant-Wise OI crash veto (`fii_pcr_z`, `cli_opt_z`)**, **4-shock correlated intrabar MTM**, **QISM 4-timestamp Implementation Shortfall telemetry**, and automatic 60-day startup warmup.
    - Verifies egress public IP matches `AUTOTRADER_EXPECTED_STATIC_IP`, enforces `< 10 orders/sec`, and enforces non-zero `market_protection`.
 5. **Exact FY 2026–27 Zerodha / NSE / BSE Cost Model**:
    - Flat ₹20/order brokerage, **0.15% sell-side STT** (Apr 1, 2026 Budget revision), 0.03553% NFO / 0.0355% BFO transaction fee, SEBI turnover fee, 0.003% buy-side stamp duty, 18% GST, liquidity-tiered spreads, and bid-ask slippage.
@@ -48,15 +48,17 @@ A safety-first, fully automated Indian options trading framework for **Zerodha K
 
 ## Included Defined-Risk Strategies & Real-Data Research
 
-`AutoTrader` ships with 11 transparent, strictly defined-risk templates (intraday `MIS` and multi-day positional `NRML`) plus an honest real-data study in [docs/RESEARCH_REPORT.md](docs/RESEARCH_REPORT.md):
+`AutoTrader` ships with 13 transparent, strictly defined-risk templates (intraday `MIS` and multi-day positional `NRML`) plus an honest real-data study in [docs/RESEARCH_REPORT.md](docs/RESEARCH_REPORT.md):
 
 | Strategy | Mode | Regime | Structure | Risk Profile |
 | :--- | :--- | :--- | :--- | :--- |
+| **`multi_sleeve_portfolio` (Default Arch A)** | NRML | Orthogonal 2-Sleeve | Concurrent `cal_protected_credit` + `vix_crush_put_spread` Pillai v2 (`+0.02` wkly corr, `4/4` WF folds) | Strictly defined-risk (`2%` wings, SEBI T-1) |
+| **`cal_protected_credit`** | NRML | Positive Blended VRP + Calm OI | SELL near-wk `0.22Δ` round-strike / BUY next-wk `2.0%` OTM wing (holiday-safe SEBI T-1 exit) | Capped at diagonal spread risk |
+| **`vix_crush_put_spread` (Pillai v2)** | NRML | High-VIX / 3d-Dip Stabilization | `2.0%`-wide Bull Put spread gated by VIX stabilization, SMA50 support, & T-1 FII OI veto | Capped at wing width minus credit |
+| **`weekly_vrp_spread` (v3)** | NRML | Positive Blended VRP + Trend | `2.0%` wide-wing Bull Put / Bear Call (NIFTY + SENSEX cross-index validated) + T-1 OI veto | Capped at wing width minus credit |
+| `calendar_diagonal` | NRML | Inverted VRP / Backwardation | Long-vega `%`-of-spot SELL near weekly / BUY next weekly (mandatory SEBI T-1 exit) | Capped near net debit paid |
 | `regime_vrp_portfolio` | NRML | Adaptive 3-Regime | Routes between VRP Credit Spread, Long-Vega Calendar (T-1 exit), & Cash | Strictly defined-risk / Cash |
-| `weekly_vrp_spread` | NRML | Positive True VRP + Trend | Round-strike Bull Put / Bear Call (Black-76 + Yang-Zhang RV + trailing lock) | Capped at wing width minus credit |
-| `calendar_diagonal` | NRML | Inverted VRP / Backwardation | Long-vega SELL near weekly / BUY next weekly (mandatory SEBI T-1 exit) | Capped near net debit paid |
 | `weekly_vrp_condor` | NRML | Low-trend, True VRP > 0 | Pre-expiry Iron Condor (Yang-Zhang RV + optional leg-wise SL) | Capped at wing width minus credit |
-| `vix_crush_put_spread` | NRML | Post-pullback IV crush | Oversold RSI(3) stabilization Bull Put credit spread | Capped at wing width minus credit |
 | `monthly_vrp_condor` | NRML | Low-gamma monthly | 18–35 DTE Iron Condor, exits by 7 DTE | Capped at wing width minus credit |
 | `swing_trend_debit` | NRML | Breakout + low VIX | Multi-day Bull Call / Bear Put debit spread | Capped at net debit paid |
 | `trend_pullback_debit` | NRML | Pullback trend | EMA(8/21) pullback vertical debit spread | Capped at net debit paid |
@@ -71,24 +73,24 @@ A safety-first, fully automated Indian options trading framework for **Zerodha K
 Requires **Python 3.12+** (zero third-party dependencies needed for backtesting, historical fetching, paper trading, tests, and MCP server; optional `pyarrow` for Hugging Face parquet export and `kiteconnect` for `KiteTicker` WebSocket).
 
 ```bash
-# 1. Run full test suite (28 unit + integration tests)
+# 1. Run full test suite (38 unit + integration tests)
 PYTHONPATH=src pytest -v
 
-# 2. Download real NIFTY/SENSEX + India VIX candles, NSE Bhavcopy, and Participant-Wise OI (no API key)
-PYTHONPATH=src python3 -m autotrader.cli fetch-public-history --underlying NIFTY --interval 60m --range 730d --out data/nifty_60m_2y.csv
-PYTHONPATH=src python3 -m autotrader.cli fetch-nse-bhavcopy --underlying NIFTY --from-date 2026-11-01 --to-date 2026-12-22 --out data/nse_bhavcopy/nifty_bhavcopy.csv
-PYTHONPATH=src python3 -m autotrader.cli fetch-participant-oi --from-date 2026-12-01 --to-date 2026-12-22 --out data/nse_participant_oi.csv
+# 2. Sync official T-1 NSE Participant-Wise OI & check Paper-to-Live readiness gates
+PYTHONPATH=src python3 -m autotrader.cli sync-participant-oi --online
+PYTHONPATH=src python3 -m autotrader.cli live-readiness
+PYTHONPATH=src python3 -m autotrader.cli shortfall-report
 
-# 3. Download REAL historical NSE multi-expiry option chain CSVs & run honest rolling purged walk-forward
+# 3. Download REAL historical NSE/BSE multi-expiry option chain CSVs & run honest purged walk-forward
 PYTHONPATH=src python3 -m autotrader.cli fetch-hf-options --underlying NIFTY --from-expiry 2026-01-01 --to-expiry 2026-07-31 --bar-minutes 15 --out-dir data/real_options/NIFTY
-PYTHONPATH=src python3 -m autotrader.cli backtest-real-options --strategy regime_vrp_portfolio --spot-csv data/real_options/NIFTY/NIFTY_spot_15m.csv --options-dir data/real_options/NIFTY --vix-csv data/nifty_60m_2y.csv
-PYTHONPATH=src python3 -m autotrader.cli rolling-walk-forward --strategy weekly_vrp_spread --spot-csv data/real_options/NIFTY_30m/NIFTY_spot_30m.csv --options-dir data/real_options/NIFTY_30m --vix-csv data/nifty_60m_2y.csv --folds 4
+PYTHONPATH=src python3 -m autotrader.cli backtest-real-options --strategy multi_sleeve_portfolio --spot-csv data/real_options/NIFTY/NIFTY_spot_15m.csv --options-dir data/real_options/NIFTY --vix-csv data/nifty_60m_2y.csv
+PYTHONPATH=src python3 -m autotrader.cli rolling-walk-forward --strategy multi_sleeve_portfolio --spot-csv data/real_options/NIFTY_30m/NIFTY_spot_30m.csv --options-dir data/real_options/NIFTY_30m --vix-csv data/nifty_60m_2y.csv --folds 4
 
 # 4. Run PAPER trading on LIVE Kite multi-expiry quotes while recording real bid/ask depth & OI
-PYTHONPATH=src python3 -m autotrader.cli paper-record --strategy regime_vrp_portfolio
+PYTHONPATH=src python3 -m autotrader.cli paper-record --strategy multi_sleeve_portfolio
 
 # 5. Run a simulated offline PAPER session & inspect status
-PYTHONPATH=src python3 -m autotrader.cli paper --strategy weekly_vrp_spread
+PYTHONPATH=src python3 -m autotrader.cli paper --strategy multi_sleeve_portfolio
 PYTHONPATH=src python3 -m autotrader.cli status
 ```
 
@@ -102,7 +104,7 @@ pip install -e .
 ## Using Inside Antigravity
 
 When you open this repository in Antigravity, `.agents/plugins/kite-trader/` is discovered automatically and provides:
-- **MCP Server (`autotrader`)**: Lets Antigravity call `list_strategies`, `compare_strategies`, `run_backtest`, `estimate_option_cost`, `run_paper_session`, `get_system_status`, `get_ledger_report`, and `set_kill_switch`.
+- **MCP Server (`autotrader`)**: Lets Antigravity call `list_strategies`, `compare_strategies`, `run_backtest`, `run_real_chain_backtest`, `run_walk_forward`, `sync_participant_oi`, `get_execution_shortfall_report`, `check_live_readiness`, `estimate_option_cost`, `run_paper_session`, `get_system_status`, `get_ledger_report`, and `set_kill_switch`.
 - **Lifecycle Hooks (`hooks.json`)**:
   - `PreToolUse` hard-blocks printing `.env`/Kite secrets or bypassing `RiskManager` via raw `api.kite.trade/orders` commands, and forces confirmation before `autotrader live` or disabling the kill switch.
   - `PostToolUse` writes sanitized JSONL audit entries to `logs/audit.jsonl`.

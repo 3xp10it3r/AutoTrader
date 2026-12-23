@@ -154,15 +154,53 @@ An independent quantitative & production engineering audit identified and fixed 
 
 ---
 
-## 3. Practical Conclusions & Path to a Real Live Edge
+### G. Deep-Research Breakthrough & Phases 5–8 Production Engine Benchmarks (2024–2026 NIFTY + 15m 2026 + Untouched BSE SENSEX OOS)
+
+To resolve the weak `DSR = 0.06–0.11` and `1`-lot cost drag documented in Section F, we conducted a second research cycle across **603 real NIFTY 30m sessions**, **103 high-res 15m 2026 NIFTY sessions**, **185 real BSE SENSEX multi-expiry sessions**, and **733 official NSE Participant-Wise OI days (`2024-01-01 → 2026-12-22`)**, uncovering three structural laws:
+1. **Cross-Strike Wing VRP Bleed**: On NSE NIFTY (`3–6 DTE`), realized VRP climbs sharply into OTM puts (`0.50Δ = +1.51` → `0.22Δ = +2.70` → **`0.10Δ = +4.21` vol pts, `86.6%` positive**, `3.2×` richer than calls). Widening protective wings to **`~2.0%` of spot (`500pt` NIFTY / `1500pt` SENSEX)** or moving the wing to the **next weekly expiry (`+7 DTE`)** eliminates wing bleed.
+2. **Zero-Parameter Blended Vol + Official T-1 NSE Participant OI Crash Veto**: `0.5*VIX(T-1) + 0.5*EWMA(0.94)` tripled forward-5d OOS $R^2$ (`+0.366` vs `+0.124` for `YZ10`; `0.65/0.35` = `+0.383`, lowest QLIKE `0.3479`), while strictly causal `T-1` **`fii_pcr_net`** (`r = +0.65, t = +12.4` OOS) and **`cli_opt_net`** (`r = +0.43, t = +6.9` OOS) reliably vetoed 2026 volatility explosions (avoiding losses on every one of the 5 worst NIFTY crash days of 2024–2026).
+3. **Empirically Debunked Retail Myths**: Daily `11 AM` Iron Flies with 20%–35% leg SL/SL-to-cost (`-₹1.96L` to `-₹8.81L`, `0/4` folds), afternoon combined-SL Iron Flies (`-₹18.9k` to `-₹1.70L`), weekday-overnight 4-leg Iron Flies (`-₹34k` to `-₹83k`), and FII Index Futures L/S (`r = -0.18` OOS) all failed under real bid-ask + FY 2026–27 charges; pure ATM Calendars lost `90%` of profit under `+45 bps/leg` adverse execution shortfall.
+
+#### Production Engine Benchmarks (`run_real_chain_backtest`, `15 bps/leg` Paper Slippage, 4-Shock Correlated Intrabar SL, Exact FY 2026–27 Costs, `N_trials = 30` DSR)
+
+| Production Strategy & Dataset | Lots (Cap) | Trades | Win Rate | Gross P&L | Charges | **Net P&L (Ret%)** | **+50% Coll Ret%** | PF | MTM MaxDD | **Sharpe** | **DSR(30)** | Peak Margin |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **★ `multi_sleeve_portfolio` (Arch A: NIFTY 30m, 603d)** | **1L (`₹2L`)** | 83 | **75.9%** | `+₹50,378` | `₹8,735` | **`+₹41,643 (+20.8%)`** | **`+28.2%`** | **1.68** | **7.3%** | **`+1.32`** | **`0.49`** | `₹90,323` |
+| **★ `multi_sleeve_portfolio` (Arch A: NIFTY 30m, 603d)** | **3L (`₹5L`)** | 83 | **77.1%** | `+₹1,41,034` | `₹10,552` | **`+₹1,30,482 (+26.1%)`** | **`+33.5%`** | **1.70** | **8.7%** | **`+1.35`** | **`0.51`** | `₹2,70,970` |
+| `cal_protected_credit` (NIFTY 30m, 603d) | 3L (`₹5L`) | 48 | 77.1% | `+₹73,710` | `₹6,175` | `+₹67,535 (+13.5%)` | `+20.9%` | 1.85 | 4.3% | `+1.23` | `0.44` | `₹1,52,042` |
+| `vix_crush_put_spread` Pillai v2 (NIFTY 30m, 603d) | 3L (`₹5L`) | 35 | 77.1% | `+₹67,324` | `₹4,377` | `+₹62,947 (+12.6%)` | `+20.0%` | 1.58 | 8.7% | `+0.80` | `0.22` | `₹2,24,805` |
+| `weekly_vrp_spread` v3 (NIFTY 30m, 603d) | 3L (`₹5L`) | 50 | 72.0% | `+₹54,892` | `₹5,923` | `+₹48,969 (+9.8%)` | `+17.2%` | 1.47 | 6.4% | `+0.76` | `0.20` | `₹2,14,011` |
+| **`multi_sleeve_portfolio` (NIFTY 15m 2026 High-Res, 103d)** | 3L (`₹5L`) | 8 | 62.5% | `+₹9,418` | `₹1,118` | **`+₹8,300 (+1.7%)`** | `+2.9%` | 1.23 | 7.6% | `+0.45` | `0.04` | `₹2,16,219` |
+| **`weekly_vrp_spread` v3 (NIFTY 15m 2026 High-Res, 103d)** | 3L (`₹5L`) | 3 | 66.7% | `+₹7,888` | `₹382` | **`+₹7,506 (+1.5%)`** | `+2.8%` | 13.87 | 1.2% | `+1.14` | `0.08` | `₹1,24,952` |
+| **`weekly_vrp_spread` v3 (BSE SENSEX OOS, 185d)** | 1L (`₹2L`) | 16 | 56.2% | `+₹9,561` | `₹1,677` | **`+₹7,884 (+3.9%)`** | `+6.2%` | 1.45 | 3.6% | `+0.71` | `0.07` | `₹94,167` |
+| **`weekly_vrp_spread` v3 (BSE SENSEX OOS, 185d)** | 3L (`₹5L`) | 14 | 64.3% | `+₹37,496` | `₹1,773` | **`+₹35,723 (+7.1%)`** | `+9.4%` | 1.87 | 4.2% | **`+1.08`** | `0.13` | `₹2,82,437` |
+| **`vix_crush_put_spread` Pillai v2 (BSE SENSEX OOS, 185d)** | 1L (`₹2L`) | 5 | 80.0% | `+₹13,451` | `₹554` | **`+₹12,897 (+6.5%)`** | `+8.7%` | 4.08 | 2.1% | **`+1.40`** | `0.16` | `₹49,520` |
+| **★ `multi_sleeve_portfolio` SENSEX (`VRP-v3 + Pillai`, 185d OOS)** | 3L (`₹5L`) | 19 | **68.4%** | `+₹77,850` | `₹2,490` | **`+₹75,360 (+15.1%)`** | **`+17.4%`** | **2.41** | **5.5%** | **`+1.37`** | `0.17` | `₹3,00,568` |
+
+#### Production 4-Fold Purged Chronological Walk-Forward (`multi_sleeve_portfolio` Arch A, 3L, ₹5L Cap, 5-Day Purge Gap)
+
+| Fold | Period | OOS Trades | Win Rate | Gross P&L | Charges | **Net P&L** |
+| :---: | :--- | :---: | :---: | :---: | :---: | :---: |
+| **Fold 1** | `2024-02-12` to `2024-09-02` | 18 | 83.3% | `+₹37,226` | `₹2,211` | **`+₹35,015`** |
+| **Fold 2** | `2024-09-10` to `2025-03-27` | 34 | 70.6% | `+₹34,739` | `₹4,271` | **`+₹30,468`** |
+| **Fold 3** | `2025-04-07` to `2025-10-31` | 16 | 93.8% | `+₹57,632` | `₹2,012` | **`+₹55,621`** |
+| **Fold 4** | `2025-11-11` to `2026-07-02` *(2026 crash/inversion)* | 9 | 66.7% | `+₹14,459` | `₹1,279` | **`+₹13,180`** |
+| **TOTAL** | **4/4 Positive Folds** | **77** | **77.9%** | **`+₹1,44,056`** | **`₹9,773`** | **`+₹1,34,283`** |
+
+*Note*: Weekly MTM correlation between `cal_protected_credit` and `vix_crush_put_spread` (Pillai v2) is **`+0.02`**; 2,000-trial circular block-bootstrap 90% Sharpe CI is **`[+0.31, +2.67]`** (`P(Net > 0) = 98.2%`), and both sleeves retain `>88%–95%` of profit under `+30` to `+45 bps/leg` QISM execution shortfall.
+
+---
+
+## 3. Practical Conclusions & Paper-to-Live Promotion Gates
 
 1. **What to AVOID completely**:
-   - Daily 1-lot intraday option selling/buying (charges + slippage dominate).
-   - 0-DTE expiry-day short condors and mechanical weekly Iron Condors (`0/4` positive folds, `-₹30,810` net under honest intrabar stops).
-   - Short-DTE (`0.7–2.2` DTE) pre-expiry short spreads (3x intrabar gamma stop-out rate).
-   - Holding short weekly options over Saturday/Sunday or holding calendar spreads onto near-leg expiry day (SEBI zero margin offset + `+2%` ELM).
-2. **Next concrete steps before risking ₹1 of real capital**:
-   - **Step A — Run 3–4 weeks of `autotrader paper-record`** against live Zerodha Kite WebSocket / multi-expiry option quotes (`weekly_vrp_spread` with `allow_pre_expiry_slot = false` and `calendar_diagonal` with `option_type = "CE"`), simultaneously recording real bid-ask depth, OI, and multi-expiry IV term structure into `data/recorded/`.
-   - **Step B — Verify live execution invariants** during paper recording: confirm 60-day OHLC+VIX startup warmup, zero reconciliation mismatches, holiday-safe `T-1` calendar exits, and realistic bid-ask slippage vs our liquidity-tiered spread model.
-   - **Step C — Only after 3–4 weeks of positive net paper expectancy**, promote 1 lot to `AUTOTRADER_MODE=LIVE` on a whitelisted static-IP Mumbai VPS with broker-side resting disaster `SL-L` orders (`place_broker_disaster_sl = true`) and pre-trade Kite basket margin checks enabled.
+   - Daily intraday option selling/buying (including `11 AM` leg-SL Iron Flies and afternoon/overnight 4-leg Iron Flies — FY 2026–27 charges + bid-ask + intrabar whipsaws destroy net edge).
+   - 0-DTE expiry-day short condors, mechanical weekly Iron Condors (`0/4` folds), and tight `250pt` (`0.10Δ`) near-week put wings.
+   - Short-DTE (`0.7–2.2` DTE) pre-expiry short spreads (3× intrabar gamma stop-out rate).
+   - Holding short weekly options over Saturday/Sunday or holding diagonal/calendar spreads onto near-leg expiry day (SEBI zero margin offset + `+2%` ELM).
+2. **Mandatory Paper-to-Live Promotion Gates before risking ₹1 of real capital**:
+   - **Gate 1 (Sync OI & Run 4 Weeks of `paper-record`)**: Run `autotrader sync-participant-oi --online` daily and `autotrader paper-record --strategy multi_sleeve_portfolio` continuously on live Kite WebSocket quotes for **20+ trading days** (`4` weekly cycles) across `09:15–15:45 IST` (SEBI CAS 2.0 hours), recording live bid/ask depth and next-week `2%`-OTM wing liquidity into `data/recorded/`.
+   - **Gate 2 (QISM Implementation Shortfall Audit)**: Run `autotrader shortfall-report` and `autotrader live-readiness` — confirm `mean_shortfall_bps <= 30.0`, zero reconciliation mismatches, and clean holiday-safe `T-1` diagonal exits.
+   - **Gate 3 (Staged Capital & Collateral Deployment)**: Provision a Mumbai (`ap-south-1`) static-IP VPS whitelisted in the Kite Developer Console (SEBI April 2026 mandate), park **50%–70%** of capital in pledged cash-equivalent `LIQUIDCASE` / T-Bills (`~6.2%–6.8%` p.a.), start **Micro-Live at `1 Lot`** for 4 weeks, and only scale to **`3 Lots` (`₹5.0L` cap)** or **Dual-Index NIFTY + SENSEX (`₹8–10L` cap)** once live fills match recorded paper expectancy.
+
 

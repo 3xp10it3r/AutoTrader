@@ -6,6 +6,7 @@ mode = "PAPER"
 db_path = "data/autotrader.db"
 audit_log_path = "logs/audit.jsonl"
 instruments_cache_path = "data/instruments_cache.csv"
+participant_oi_csv_path = "data/nse_participant_oi_2024_2026.csv"
 timezone = "Asia/Kolkata"
 
 [market]
@@ -15,29 +16,34 @@ exchange = "NFO"
 # Fallback lot sizes when offline; live mode always reads actual lot size from Kite instruments dump.
 lot_size = 65
 strike_step = 50
-# Intraday operating window (IST)
+# Intraday operating window (IST) — reflects SEBI CAS 2.0 Dec 7, 2026 F&O close extension (15:45 IST)
 market_open = "09:15"
 entry_start = "09:25"
 entry_cutoff = "14:15"
-# Auto square-off well before Zerodha's 15:20 MIS cutoff and expiry-day 15:30 exercise STT trap
-square_off_time = "15:12"
-market_close = "15:30"
+# Auto square-off ahead of Zerodha's 15:26 F&O MIS auto-square-off and expiry settlement VWAP
+square_off_time = "15:15"
+market_close = "15:45"
 
 [capital]
 initial_capital = 200000.0
-# Maximum % of capital at structural wing max-loss per single strategy position
-max_risk_per_trade_pct = 8.0
+# Strategy stop-loss cap per trade (normal risk budget) vs extreme tail-wing structural cap (allows 2% wide wings)
+max_stop_loss_per_trade_pct = 4.0
+max_tail_wing_loss_pct = 18.0
+max_risk_per_trade_pct = 18.0
 # Maximum % of capital allowed to lose in a single trading day before halting
 max_daily_loss_pct = 2.5
 
 [risk]
 # Hard INR caps (whichever is stricter between % and INR caps applies)
 max_daily_loss_inr = 5000.0
-max_risk_per_trade_inr = 16000.0
+max_stop_loss_per_trade_inr = 8000.0
+max_tail_wing_loss_inr = 36000.0
+max_risk_per_trade_inr = 36000.0
 max_order_value_inr = 150000.0
-max_lots_per_trade = 2
-max_open_positions = 1
-max_trades_per_day = 3
+max_lots_per_trade = 3
+# Arch A runs 2 orthogonal sleeves simultaneously (Cal-Protected Credit + Pillai Stabilized Bull Put)
+max_open_positions = 2
+max_trades_per_day = 4
 # Require every short option leg to be paired with a protective long hedge leg
 require_defined_risk = true
 # Maximum bid-ask spread allowed as % of mid price before rejecting illiquid option entry
@@ -55,10 +61,35 @@ event_blackout_buffer_days = 1
 blackout_dates = []
 
 [strategy]
-# Default validated candidate (PAPER mode): "weekly_vrp_spread" (C5 real-chain validated)
-name = "weekly_vrp_spread"
+# Recommended Arch A (PAPER mode, 1 lot default; scale to 3 lots on INR 5L+ capital after 4-wk paper gate)
+name = "multi_sleeve_portfolio"
 lots = 1
 product = "NRML"
+
+[strategy.multi_sleeve_portfolio]
+# Arch A Core: Cal-Protected Credit (NIFTY next-wk 2% wing) + Pillai Stabilized Bull Put (+0.02 wkly corr)
+# Set sleeves = ["weekly_vrp_spread", "vix_crush_put_spread"] for BSE SENSEX dual-index runs.
+sleeves = ["cal_protected_credit", "vix_crush_put_spread"]
+
+[strategy.cal_protected_credit]
+# Sleeve 1 (NIFTY Core): SELL near-week 0.22d round-strike option, BUY next-week 2.0% OTM wing (SEBI T-1 exit)
+short_delta = 0.22
+wing_width_pct = 0.020
+min_vrp = 0.010
+vix_blend_weight = 0.50
+min_vix = 0.10
+max_vix = 0.24
+min_dte_days = 2.5
+max_dte_days = 7.5
+target_short_pct = 0.55
+stop_loss_short_pct = 0.85
+allow_bear_calls = true
+prefer_round_strikes = true
+round_step = 100
+use_participant_oi_veto = true
+fii_pcr_z_veto = 1.5
+cli_opt_z_veto = 1.5
+t_minus_1_exit_time = "14:30"
 
 [strategy.iron_condor]
 short_delta = 0.16
@@ -96,17 +127,22 @@ exit_before_weekend = true
 pre_expiry_only = true
 
 [strategy.weekly_vrp_spread]
-# Upgraded v2: Black-76 True Weekly VRP, Yang-Zhang OHLC RV, round strikes, Tue-expiry support
+# Upgraded v3: %-of-spot wide wing (2.0% = 500pt NIFTY / 1500pt SENSEX), Blended VIX/EWMA RV, T-1 NSE Participant OI veto
 short_delta = 0.22
-wing_width_points = 250
-min_vrp = 0.015
+wing_width_pct = 0.020
+wing_width_points = 500
+min_vrp = 0.010
+use_blended_rv = true
+vix_blend_weight = 0.50
+use_participant_oi_veto = true
+fii_pcr_z_veto = 1.5
+cli_opt_z_veto = 1.5
 min_vix = 0.10
 max_vix = 0.24
 max_vix_spike_ratio = 1.15
 target_profit_pct = 0.80
 stop_loss_multiple = 1.0
 allow_bear_calls = true
-# Keep pre-expiry 0.7-2.2 DTE short-gamma slot off by default (triples intrabar SL hits: 15 vs 5)
 allow_pre_expiry_slot = false
 prefer_round_strikes = true
 round_step = 100
@@ -115,20 +151,24 @@ trailing_lock_ratio = 0.50
 exit_before_weekend = true
 
 [strategy.calendar_diagonal]
-# SEBI-compliant long-vega calendar spread (mandatory T-1 exit before near-leg expiry)
-option_type = "PE"
+# SEBI-compliant long-vega calendar spread (%-of-spot normalized for NIFTY & SENSEX, mandatory T-1 exit)
+option_type = "CE"
 min_backwardation = 0.008
 max_vix = 0.25
 min_near_dte = 1.5
 max_near_dte = 7.5
+min_debit_pct = 0.0010
+max_debit_pct = 0.0180
 target_profit_pct = 0.28
-stop_loss_pct = 0.30
+stop_loss_pct = 0.32
 max_spot_drift_pct = 0.018
 round_step = 100
+use_participant_oi_veto = true
+fii_pcr_z_veto = 2.0
 
 [strategy.regime_vrp_portfolio]
 # Adaptive 3-regime router (VRP Credit Spread / Long-Vega Calendar / Cash Preservation)
-min_short_vol_vrp = 0.015
+min_short_vol_vrp = 0.010
 calendar_min_backwardation = 0.012
 
 [strategy.monthly_vrp_condor]
@@ -152,15 +192,24 @@ stop_loss_pct = 0.45
 allow_bear_puts = true
 
 [strategy.vix_crush_put_spread]
+# Upgraded v2 (Pillai Jun 2026): High-VIX (>=15.5%) OR 3-day dip (<=-1.5%) + causal stabilization & FII OI veto + 2% wide wing
 short_delta = 0.25
-wing_width_points = 200
-rsi_period = 3
-rsi_threshold = 30.0
-min_sma50_ratio = 0.96
-min_vix = 0.11
-max_vix = 0.25
-target_profit_pct = 0.60
-stop_loss_multiple = 1.5
+wing_width_pct = 0.020
+wing_width_points = 500
+high_vix_threshold = 0.155
+pullback_3d_threshold = -0.015
+min_pullback_vix = 0.12
+max_vix = 0.28
+max_vix_spike_5d_ratio = 1.12
+min_sma50_ratio = 0.95
+use_participant_oi_veto = true
+fii_pcr_z_veto = 1.5
+require_green_bar = true
+min_dte_days = 2.0
+max_dte_days = 7.5
+target_profit_pct = 0.65
+stop_loss_multiple = 1.25
+round_step = 100
 exit_before_weekend = true
 
 [strategy.trend_pullback_debit]

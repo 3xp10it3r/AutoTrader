@@ -148,6 +148,23 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("status", help="Show system mode, kill switch, open positions, and risk caps")
 
+    p_soi = sub.add_parser(
+        "sync-participant-oi",
+        help="Sync official NSE Participant-Wise OI up to T-1 and print current z-scores & crash veto",
+    )
+    p_soi.add_argument("--online", action="store_true", help="Fetch missing recent days from NSE archives")
+
+    p_sf = sub.add_parser(
+        "shortfall-report",
+        help="Show QISM 4-timestamp Implementation Shortfall summary from SQLite ledger",
+    )
+    p_sf.add_argument("--limit", type=int, default=200)
+
+    sub.add_parser(
+        "live-readiness",
+        help="Run automated Paper-to-Live Go/No-Go readiness checklist",
+    )
+
     p_ks = sub.add_parser("kill-switch", help="Activate or deactivate emergency kill switch")
     ks_group = p_ks.add_mutually_exclusive_group(required=True)
     ks_group.add_argument("--on", action="store_true", help="Activate kill switch")
@@ -357,6 +374,18 @@ def main(argv: list[str] | None = None) -> int:
         print("Session authenticated successfully for user_id:", data.get("user_id"))
         print("Save KITE_ACCESS_TOKEN into your local .env (valid until ~06:00 AM IST tomorrow):")
         print(data.get("access_token", ""))
+        return 0
+
+    if args.command == "sync-participant-oi":
+        _print_json(AutoTraderMCPServer(cfg).call_tool("sync_participant_oi", {"sync_online": bool(args.online)}))
+        return 0
+
+    if args.command == "shortfall-report":
+        _print_json(AutoTraderMCPServer(cfg).call_tool("get_execution_shortfall_report", {"limit": args.limit}))
+        return 0
+
+    if args.command == "live-readiness":
+        _print_json(AutoTraderMCPServer(cfg).call_tool("check_live_readiness", {}))
         return 0
 
     if args.command == "mcp":

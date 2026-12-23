@@ -102,15 +102,38 @@ class ExecutionEngine:
         self.broker.cancel_order(initial.order_id)
         return self.broker.get_order_status(initial.order_id)
 
-    def _submit_leg(self, intent_id: str, leg: OrderLeg, now: datetime) -> OrderFill:
+    def _submit_leg(
+        self,
+        intent_id: str,
+        leg: OrderLeg,
+        now: datetime,
+        decision_mid_price: float = 0.0,
+        signal_ts: datetime | None = None,
+    ) -> OrderFill:
         if leg.client_tag and self.ledger.has_client_tag(leg.client_tag):
             raise RuntimeError(f"Duplicate idempotency client_tag blocked: {leg.client_tag}")
         self.risk.record_submitted(1, now)
+        sent_ts = datetime.now(timezone.utc)
         initial = self.broker.place_order(
             leg, market_protection_pct=self.cfg.risk.market_protection_pct
         )
         final = self._wait_for_fill(initial)
+        fill_ts = datetime.now(timezone.utc)
         self.ledger.record_order(intent_id, final)
+        if final.filled_quantity > 0 and final.average_price > 0:
+            ref_mid = decision_mid_price if decision_mid_price > 0 else (leg.limit_price or final.average_price)
+            self.ledger.record_execution_shortfall(
+                intent_id=intent_id,
+                client_tag=final.client_tag,
+                tradingsymbol=final.tradingsymbol,
+                side=final.side,
+                quantity=final.filled_quantity,
+                signal_ts=signal_ts or now,
+                sent_ts=sent_ts,
+                fill_ts=fill_ts,
+                decision_mid_price=ref_mid,
+                fill_price=final.average_price,
+            )
         return final
 
     def _rollback_filled_legs(
@@ -230,10 +253,23 @@ class ExecutionEngine:
                         "WARN",
                         {"intent_id": intent.intent_id, "error": str(exc)},
                     )
-            return self._execute_entry(intent, ts)
-        return self._execute_exit(intent, ts)
+            return self._execute_entry(intent, ts, chain=chain)
+        return self._execute_exit(intent, ts, chain=chain)
 
-    def _execute_entry(self, intent: MultiLegIntent, ts: datetime) -> ExecutionReport:
+    @staticmethod
+    def _decision_mid(chain: OptionChain | None, leg: OrderLeg) -> float:
+        if chain is None:
+            return 0.0
+        q = chain.get_quote_for_contract(leg.contract)
+        if q is None:
+            return 0.0
+        if q.bid > 0 and q.ask > 0:
+            return (q.bid + q.ask) / 2.0
+        return q.ltp
+
+    def _execute_entry(
+        self, intent: MultiLegIntent, ts: datetime, chain: OptionChain | None = None
+    ) -> ExecutionReport:
         # CRITICAL: Execute BUY / HEDGE legs FIRST, then SELL / SHORT legs!
         ordered_legs = sorted(
             intent.legs,
@@ -244,7 +280,13 @@ class ExecutionEngine:
 
         for leg in ordered_legs:
             try:
-                fill = self._submit_leg(intent.intent_id, leg, ts)
+                fill = self._submit_leg(
+                    intent.intent_id,
+                    leg,
+                    ts,
+                    decision_mid_price=self._decision_mid(chain, leg),
+                    signal_ts=intent.timestamp,
+                )
             except Exception as exc:  # noqa: BLE001
                 errors = [f"Order error on {leg.contract.tradingsymbol}: {exc}"]
                 rb_fills = self._rollback_filled_legs(intent.intent_id, filled_pairs, ts)
@@ -359,7 +401,9 @@ class ExecutionEngine:
         if changed:
             self.ledger.save_open_structure(structure)
 
-    def _execute_exit(self, intent: MultiLegIntent, ts: datetime) -> ExecutionReport:
+    def _execute_exit(
+        self, intent: MultiLegIntent, ts: datetime, chain: OptionChain | None = None
+    ) -> ExecutionReport:
         structure = next(
             (s for s in self.open_structures if s.structure_id == intent.structure_id), None
         )
@@ -375,7 +419,13 @@ class ExecutionEngine:
 
         for leg in ordered_legs:
             try:
-                fill = self._submit_leg(intent.intent_id, leg, ts)
+                fill = self._submit_leg(
+                    intent.intent_id,
+                    leg,
+                    ts,
+                    decision_mid_price=self._decision_mid(chain, leg),
+                    signal_ts=intent.timestamp,
+                )
                 fills.append(fill)
                 if fill.filled_quantity > 0 and structure is not None:
                     # Immediately record filled exit quantity so retries NEVER double-close this leg!

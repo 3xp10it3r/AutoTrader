@@ -7,10 +7,25 @@ contains authoritative lot sizes, strike prices, and holiday-adjusted expiry dat
 from __future__ import annotations
 
 import csv
-from datetime import date, timedelta
+from datetime import date, time as dt_time, timedelta
 from pathlib import Path
 
 from autotrader.models import OptionContract, OptionType
+
+
+def exchange_fno_close_time(trade_date: date) -> dt_time:
+    """Return authoritative NSE/BSE equity derivatives continuous close time (IST).
+
+    Reflects SEBI Closing Auction Session (CAS) extensions:
+    - Before 2026-08-03: 15:30 IST
+    - 2026-08-03 to 2026-12-06 (CAS Phase 1): 15:40 IST
+    - 2026-12-07 onward (CAS 2.0, SEBI circular HO/47/11/11(3)2025-MRD-POD2/I/23843/2026): 15:45 IST
+    """
+    if trade_date >= date(2026, 12, 7):
+        return dt_time(15, 45)
+    if trade_date >= date(2026, 8, 3):
+        return dt_time(15, 40)
+    return dt_time(15, 30)
 
 # 2026 exchange specifications (used as offline defaults only; live mode parses Kite instruments)
 DEFAULT_SPECS: dict[str, dict[str, int | str]] = {

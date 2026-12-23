@@ -186,6 +186,7 @@ def run_backtest(
     num_trials_for_dsr: int = 1,
     collateral_yield_annual_pct: float = 6.2,
     strict_prebuilt_chains: bool = False,
+    participant_oi_feed: Any = None,
 ) -> BacktestReport:
     """Run an event-driven backtest with full 2026 Indian F&O costs, slippage, MTM equity, and risk caps."""
     if sessions is None:
@@ -195,6 +196,14 @@ def run_backtest(
             sessions = generate_synthetic_sessions(num_days=num_days, seed=seed)
 
     strategy = build_strategy(cfg, strategy_name=strategy_name, param_overrides=param_overrides)
+    if participant_oi_feed is not None:
+        strategy.set_participant_oi_feed(participant_oi_feed)
+    elif cfg.general.participant_oi_csv_path.exists():
+        from autotrader.data.oi_analytics import ParticipantOIFeed
+
+        oi_feed = ParticipantOIFeed(csv_path=cfg.general.participant_oi_csv_path)
+        if len(oi_feed) > 0:
+            strategy.set_participant_oi_feed(oi_feed)
     broker = PaperBroker(
         initial_cash=cfg.capital.initial_capital,
         slippage_bps=cfg.execution.paper_slippage_bps,
@@ -469,6 +478,7 @@ def run_real_chain_backtest(
     param_overrides: dict[str, Any] | None = None,
     check_intrabar_stops: bool = True,
     num_trials_for_dsr: int = 1,
+    participant_oi_feed: Any = None,
 ) -> BacktestReport:
     """Backtest directly on REAL historical exchange option chain prices (zero BS fallback)."""
     sessions = [[bar for bar, _ in day] for day in real_sessions]
@@ -482,6 +492,7 @@ def run_real_chain_backtest(
         check_intrabar_stops=check_intrabar_stops,
         num_trials_for_dsr=num_trials_for_dsr,
         strict_prebuilt_chains=True,
+        participant_oi_feed=participant_oi_feed,
     )
 
 
@@ -504,6 +515,12 @@ def run_rolling_walk_forward(
     if n < warmup_sessions + num_folds * 15:
         raise ValueError(f"Not enough sessions ({n}) for {num_folds}-fold purged walk-forward.")
 
+    oi_feed = None
+    if cfg.general.participant_oi_csv_path.exists():
+        from autotrader.data.oi_analytics import ParticipantOIFeed
+
+        oi_feed = ParticipantOIFeed(csv_path=cfg.general.participant_oi_csv_path)
+
     usable = n - warmup_sessions
     fold_len = usable // num_folds
     fold_results: list[dict[str, Any]] = []
@@ -520,6 +537,7 @@ def run_rolling_walk_forward(
             real_sessions=sub_sessions,
             param_overrides=param_overrides,
             num_trials_for_dsr=num_trials_for_dsr,
+            participant_oi_feed=oi_feed,
         )
         # Filter trades strictly inside OOS window (after warmup + purge boundary)
         oos_first_day = real_sessions[min(oos_start + purge_sessions, oos_end - 1)][0][0].timestamp.date()
@@ -623,10 +641,10 @@ def _compile_report(
                 kurtosis=kurt,
             )
 
-    # Margin & pledged collateral economics (90% of capital pledged in LiquidBees @ ~6.2% p.a.)
+    # Margin & pledged collateral economics (conservative 50% cash-equivalent LiquidCase/T-Bill @ ~6.2% p.a.)
     ret_on_margin = (net_pnl / peak_margin_used_inr * 100.0) if peak_margin_used_inr > 0 else 0.0
     years = max(sessions_tested / 252.0, 1.0 / 252.0)
-    pledged_yield_pct = 0.90 * collateral_yield_annual_pct * years
+    pledged_yield_pct = 0.50 * collateral_yield_annual_pct * years
     collateral_enhanced_ret = return_pct + pledged_yield_pct
 
     trades_dicts = [

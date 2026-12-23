@@ -7,9 +7,11 @@ from typing import Any
 from autotrader.config import AppConfig
 from autotrader.models import ProductType
 from autotrader.strategies.base import BaseOptionsStrategy
+from autotrader.strategies.cal_protected_credit import CalendarProtectedCreditStrategy
 from autotrader.strategies.calendar_diagonal import CalendarDiagonalStrategy
 from autotrader.strategies.iron_condor import IronCondorStrategy
 from autotrader.strategies.monthly_vrp_condor import MonthlyVRPCondorStrategy
+from autotrader.strategies.multi_sleeve_portfolio import MultiSleevePortfolioStrategy
 from autotrader.strategies.orb_debit_spread import ORBDebitSpreadStrategy
 from autotrader.strategies.regime_portfolio import RegimeVRPPortfolioStrategy
 from autotrader.strategies.swing_trend_debit import SwingTrendDebitStrategy
@@ -20,17 +22,19 @@ from autotrader.strategies.weekly_vrp_condor import WeeklyVRPCondorStrategy
 from autotrader.strategies.weekly_vrp_spread import WeeklyVRPSpreadStrategy
 
 STRATEGY_CLASSES: dict[str, type[BaseOptionsStrategy]] = {
+    MultiSleevePortfolioStrategy.name: MultiSleevePortfolioStrategy,
+    CalendarProtectedCreditStrategy.name: CalendarProtectedCreditStrategy,
+    WeeklyVRPSpreadStrategy.name: WeeklyVRPSpreadStrategy,
+    VIXCrushPutSpreadStrategy.name: VIXCrushPutSpreadStrategy,
+    CalendarDiagonalStrategy.name: CalendarDiagonalStrategy,
+    RegimeVRPPortfolioStrategy.name: RegimeVRPPortfolioStrategy,
     IronCondorStrategy.name: IronCondorStrategy,
     ORBDebitSpreadStrategy.name: ORBDebitSpreadStrategy,
     VWAPCreditSpreadStrategy.name: VWAPCreditSpreadStrategy,
-    WeeklyVRPSpreadStrategy.name: WeeklyVRPSpreadStrategy,
     WeeklyVRPCondorStrategy.name: WeeklyVRPCondorStrategy,
     MonthlyVRPCondorStrategy.name: MonthlyVRPCondorStrategy,
     SwingTrendDebitStrategy.name: SwingTrendDebitStrategy,
-    VIXCrushPutSpreadStrategy.name: VIXCrushPutSpreadStrategy,
     TrendPullbackDebitStrategy.name: TrendPullbackDebitStrategy,
-    CalendarDiagonalStrategy.name: CalendarDiagonalStrategy,
-    RegimeVRPPortfolioStrategy.name: RegimeVRPPortfolioStrategy,
 }
 
 
@@ -52,6 +56,13 @@ def build_strategy(
         raise ValueError(f"Unknown strategy '{name}'. Available: {available}")
 
     params = cfg.strategy.params_for(name)
+    if name == MultiSleevePortfolioStrategy.name:
+        # Automatically forward per-sleeve config blocks from default.toml unless overridden
+        sleeve_params = dict(params.get("sleeve_params", {}))
+        for s_name in params.get("sleeves") or ["cal_protected_credit", "vix_crush_put_spread"]:
+            if s_name not in sleeve_params:
+                sleeve_params[s_name] = cfg.strategy.params_for(s_name)
+        params["sleeve_params"] = sleeve_params
     if param_overrides:
         params.update(param_overrides)
 

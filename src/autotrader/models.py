@@ -415,43 +415,62 @@ class OpenStructure:
     def worst_intrabar_mtm(self, chain: OptionChain) -> float:
         """Evaluate worst realistic correlated intrabar MTM using option bar high/low candles.
 
-        For a same-type spread (e.g., Bull Put / Bear Call), an adverse underlying move lifts
-        both the short and long legs toward their bar highs together; for a single/uncorrelated
-        long leg, downside hits bar low. We evaluate both `all-at-high` and `all-at-low`
-        correlated shock scenarios and return the worse MTM (never better than close MTM).
+        Evaluates four physically consistent correlated market shocks:
+        1. Rally shock: CE hits bar high while PE hits bar low.
+        2. Crash shock: PE hits bar high while CE hits bar low.
+        3. Vol-Up shock: all legs hit bar high together (same-type adverse vertical/vol spike).
+        4. Vol-Down shock: all legs hit bar low together (vol crush / long-option bleed).
+        Never returns a value better than close-of-bar MTM.
         """
         close_mtm = self.mark_to_market(chain)
         charges = sum(leg.entry_charges_inr + leg.exit_charges_inr for leg in self.legs)
         has_ohlc = False
+        gross_rally = 0.0
+        gross_crash = 0.0
         gross_high_shock = 0.0
         gross_low_shock = 0.0
 
         for leg in self.legs:
             if leg.remaining_quantity <= 0:
                 realized = leg.realized_pnl()
+                gross_rally += realized
+                gross_crash += realized
                 gross_high_shock += realized
                 gross_low_shock += realized
                 continue
             quote = chain.get_quote_for_contract(leg.contract)
             if quote is not None and quote.high > 0 and quote.low > 0:
                 has_ohlc = True
-                half_spr = max(0.0, (quote.ask - quote.bid) / 2.0) if (quote.ask > 0 and quote.bid > 0) else 0.0
-                hi_mark = (
-                    quote.high + half_spr if leg.side == Side.SELL else max(0.05, quote.high - half_spr)
+                half_spr = (
+                    max(0.0, (quote.ask - quote.bid) / 2.0)
+                    if (quote.ask > 0 and quote.bid > 0)
+                    else 0.0
                 )
-                lo_mark = (
-                    quote.low + half_spr if leg.side == Side.SELL else max(0.05, quote.low - half_spr)
-                )
+                hi_raw = max(quote.high, quote.ltp)
+                lo_raw = min(quote.low, quote.ltp) if quote.low > 0 else quote.ltp
+                hi_mark = hi_raw + half_spr if leg.side == Side.SELL else max(0.05, hi_raw - half_spr)
+                lo_mark = lo_raw + half_spr if leg.side == Side.SELL else max(0.05, lo_raw - half_spr)
+                is_ce = leg.contract.option_type == OptionType.CE
+                gross_rally += leg.unrealized_pnl(hi_mark if is_ce else lo_mark)
+                gross_crash += leg.unrealized_pnl(lo_mark if is_ce else hi_mark)
                 gross_high_shock += leg.unrealized_pnl(hi_mark)
                 gross_low_shock += leg.unrealized_pnl(lo_mark)
             else:
                 u = leg.unrealized_pnl()
+                gross_rally += u
+                gross_crash += u
                 gross_high_shock += u
                 gross_low_shock += u
 
         if not has_ohlc:
             return close_mtm
-        return min(close_mtm, gross_high_shock - charges, gross_low_shock - charges)
+        return min(
+            close_mtm,
+            gross_rally - charges,
+            gross_crash - charges,
+            gross_high_shock - charges,
+            gross_low_shock - charges,
+        )
 
     def net_greeks(self, chain: OptionChain) -> dict[str, float]:
         """Compute net position Greeks (per-unit scaled by signed remaining lot count)."""

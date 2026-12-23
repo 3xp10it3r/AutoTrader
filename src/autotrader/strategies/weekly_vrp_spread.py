@@ -34,7 +34,7 @@ from autotrader.models import (
     Side,
     UnderlyingBar,
 )
-from autotrader.pricing.volatility import DailyOHLC, yang_zhang_rv
+from autotrader.pricing.volatility import DailyOHLC, blended_vol_forecast, yang_zhang_rv
 from autotrader.risk.regime import VIXRegimeFilter
 from autotrader.strategies.base import (
     BaseOptionsStrategy,
@@ -48,23 +48,29 @@ class WeeklyVRPSpreadStrategy(BaseOptionsStrategy):
     name = "weekly_vrp_spread"
     holds_overnight = True
     description = (
-        "Defined-risk weekly positional (NRML) 2-leg credit spread gated by True Weekly VRP "
-        "(Black-76 ATM IV - Yang-Zhang OHLC RV), VIX regime velocity, round-strike liquidity, "
-        "OI walls, and active trailing profit lock."
+        "Defined-risk weekly positional (NRML) 2-leg credit spread v3 gated by Blended "
+        "VIX/EWMA VRP, %-of-spot wide protective wing (2.0%), T-1 NSE Participant OI veto, "
+        "round-strike liquidity, and active trailing profit lock."
     )
 
     def __init__(self, **kwargs: Any) -> None:
         kwargs["product"] = ProductType.NRML
         super().__init__(**kwargs)
         self.short_delta = float(self.params.get("short_delta", 0.22))
-        self.wing_width_points = float(self.params.get("wing_width_points", 250.0))
-        self.min_vrp = float(self.params.get("min_vrp", 0.015))
+        self.wing_width_pct = float(self.params.get("wing_width_pct", 0.020))
+        self.wing_width_points = float(self.params.get("wing_width_points", 500.0))
+        self.min_vrp = float(self.params.get("min_vrp", 0.010))
+        self.use_blended_rv = bool(self.params.get("use_blended_rv", True))
+        self.vix_blend_weight = float(self.params.get("vix_blend_weight", 0.50))
+        self.use_participant_oi_veto = bool(self.params.get("use_participant_oi_veto", True))
+        self.fii_pcr_z_veto = float(self.params.get("fii_pcr_z_veto", 1.5))
+        self.cli_opt_z_veto = float(self.params.get("cli_opt_z_veto", 1.5))
         self.min_vix = float(self.params.get("min_vix", 0.10))
         self.max_vix = float(self.params.get("max_vix", 0.24))
         self.max_vix_spike_ratio = float(self.params.get("max_vix_spike_ratio", 1.15))
         self.min_dte_days = float(self.params.get("min_dte_days", 2.5))
         self.max_dte_days = float(self.params.get("max_dte_days", 7.5))
-        self.allow_pre_expiry_slot = bool(self.params.get("allow_pre_expiry_slot", True))
+        self.allow_pre_expiry_slot = bool(self.params.get("allow_pre_expiry_slot", False))
         self.pre_expiry_min_dte = float(self.params.get("pre_expiry_min_dte", 0.7))
         self.pre_expiry_max_dte = float(self.params.get("pre_expiry_max_dte", 2.2))
         self.target_profit_pct = float(self.params.get("target_profit_pct", 0.80))
@@ -141,7 +147,11 @@ class WeeklyVRPSpreadStrategy(BaseOptionsStrategy):
             self._cur_day_ohlc[3] = bar.close
         self._last_day = bar_day
 
-    def _realized_vol(self) -> float | None:
+    def _realized_vol(self, vix_decimal: float = 0.0) -> float | None:
+        if self.use_blended_rv:
+            return blended_vol_forecast(
+                vix_decimal, self._daily_ohlc, vix_weight=self.vix_blend_weight
+            )
         return yang_zhang_rv(self._daily_ohlc, lookback=self.rv_lookback_days)
 
     def _sma(self, period: int) -> float | None:
@@ -157,6 +167,7 @@ class WeeklyVRPSpreadStrategy(BaseOptionsStrategy):
         t_hhmm = chain.timestamp.time().replace(second=0, microsecond=0)
         weekday = chain.timestamp.weekday()
         mtm = structure.mark_to_market(chain)
+        worst_mtm = structure.worst_intrabar_mtm(chain)
         is_expiry_day = chain.timestamp.date() >= structure.expiry
 
         # Track peak MTM for active trailing profit lock
@@ -169,10 +180,10 @@ class WeeklyVRPSpreadStrategy(BaseOptionsStrategy):
             return self.build_exit_intent(structure, chain, "EXPIRY_DAY_EXIT")
         if self.exit_before_weekend and weekday == 4 and t_hhmm >= self.weekend_exit_time:
             return self.build_exit_intent(structure, chain, "PRE_WEEKEND_EXIT")
+        if structure.stop_loss_inr > 0 and worst_mtm <= -structure.stop_loss_inr:
+            return self.build_exit_intent(structure, chain, f"STOP_LOSS_HIT (worst={worst_mtm:.1f})")
         if structure.target_pnl_inr > 0 and mtm >= structure.target_pnl_inr:
             return self.build_exit_intent(structure, chain, f"TARGET_HIT (MTM={mtm:.1f})")
-        if structure.stop_loss_inr > 0 and mtm <= -structure.stop_loss_inr:
-            return self.build_exit_intent(structure, chain, f"STOP_LOSS_HIT (MTM={mtm:.1f})")
 
         # Active trailing profit lock: once MTM reaches activate threshold, protect locked profit floor
         if (
@@ -199,6 +210,7 @@ class WeeklyVRPSpreadStrategy(BaseOptionsStrategy):
         intents: list[MultiLegIntent] = []
 
         weekday = chain.timestamp.weekday()
+        ts_day = chain.timestamp.date()
 
         # 1. Manage open weekly positions
         my_open = [s for s in open_structures if s.strategy_name == self.name]
@@ -213,7 +225,7 @@ class WeeklyVRPSpreadStrategy(BaseOptionsStrategy):
         if not self.in_entry_window(chain.timestamp):
             return intents
 
-        # 2. Expiry-weekday-agnostic DTE slot classification (fixes Sep 2025 Tue-expiry break!)
+        # 2. Expiry-weekday-agnostic DTE slot classification
         dte = chain.dte_days()
         if self.min_dte_days <= dte <= self.max_dte_days:
             slot = "MAIN"
@@ -225,25 +237,40 @@ class WeeklyVRPSpreadStrategy(BaseOptionsStrategy):
         if (chain.expiry, slot) in self._traded_slots:
             return intents
 
-        # 3. VIX regime + velocity filter
+        # 3. VIX regime + velocity filter & T-1 Official NSE Participant OI crash veto
         if not self._vix_filter.check_short_vol_entry(bar.iv).allowed:
             return intents
 
-        rv = self._realized_vol()
+        if self.use_participant_oi_veto and self._participant_oi_feed is not None:
+            allowed, _ = self._participant_oi_feed.check_vol_explosion_veto(
+                ts_day,
+                fii_pcr_z_cap=self.fii_pcr_z_veto,
+                cli_opt_z_cap=self.cli_opt_z_veto,
+            )
+            if not allowed:
+                return intents
+
+        rv = self._realized_vol(bar.iv)
         sma = self._sma(self.trend_sma_days)
         if rv is None or sma is None:
             return intents
 
-        # 4. True Weekly VRP = Real Weekly Black-76 ATM IV - Yang-Zhang OHLC RV10
+        # 4. Weekly VRP = Real Weekly Black-76 ATM IV - Blended VIX/EWMA (or YZ10)
         weekly_iv = chain.atm_iv()
         iv_for_vrp = weekly_iv if weekly_iv > 0.03 else bar.iv
         vrp = iv_for_vrp - rv
         if vrp < self.min_vrp:
             return intents
 
-        # 5. Trend regime + optional OI wall confirmation
+        # 5. Trend regime + %-of-spot wide protective wing + optional OI wall confirmation
         bullish = bar.close >= sma * 0.995
         oi_info = analyze_option_chain_oi(chain) if self.use_oi_wall_filter else None
+        step = self.round_step if self.round_step > 0 else 100.0
+        wing_pts = (
+            max(step, round((bar.close * self.wing_width_pct) / step) * step)
+            if self.wing_width_pct > 0
+            else self.wing_width_points
+        )
 
         if bullish:
             opt_type = OptionType.PE
@@ -252,22 +279,21 @@ class WeeklyVRPSpreadStrategy(BaseOptionsStrategy):
                 self.short_delta,
                 min_ltp=10.0,
                 prefer_round_strikes=self.prefer_round_strikes,
-                round_step=self.round_step,
+                round_step=step,
             )
             if short_q is None:
                 return intents
             if (
                 oi_info is not None
                 and oi_info.put_oi_wall is not None
-                and short_q.contract.strike > oi_info.put_oi_wall + 100.0
+                and short_q.contract.strike > oi_info.put_oi_wall + step
             ):
-                # Snap short PE to or below the Put OI support wall when requested
                 wall_q = chain.get_quote(oi_info.put_oi_wall, OptionType.PE)
                 if wall_q is not None and wall_q.ltp >= 10.0:
                     short_q = wall_q
-            raw_long = short_q.contract.strike - self.wing_width_points
-            if self.prefer_round_strikes and self.round_step > 0:
-                raw_long = round(raw_long / self.round_step) * self.round_step
+            raw_long = short_q.contract.strike - wing_pts
+            if self.prefer_round_strikes and step > 0:
+                raw_long = round(raw_long / step) * step
             long_strike = chain.nearest_strike(raw_long)
             long_q = chain.get_quote(long_strike, opt_type)
             direction_label = "BULL_PUT"
@@ -280,21 +306,21 @@ class WeeklyVRPSpreadStrategy(BaseOptionsStrategy):
                 self.short_delta,
                 min_ltp=10.0,
                 prefer_round_strikes=self.prefer_round_strikes,
-                round_step=self.round_step,
+                round_step=step,
             )
             if short_q is None:
                 return intents
             if (
                 oi_info is not None
                 and oi_info.call_oi_wall is not None
-                and short_q.contract.strike < oi_info.call_oi_wall - 100.0
+                and short_q.contract.strike < oi_info.call_oi_wall - step
             ):
                 wall_q = chain.get_quote(oi_info.call_oi_wall, OptionType.CE)
                 if wall_q is not None and wall_q.ltp >= 10.0:
                     short_q = wall_q
-            raw_long = short_q.contract.strike + self.wing_width_points
-            if self.prefer_round_strikes and self.round_step > 0:
-                raw_long = round(raw_long / self.round_step) * self.round_step
+            raw_long = short_q.contract.strike + wing_pts
+            if self.prefer_round_strikes and step > 0:
+                raw_long = round(raw_long / step) * step
             long_strike = chain.nearest_strike(raw_long)
             long_q = chain.get_quote(long_strike, opt_type)
             direction_label = "BEAR_CALL"
@@ -306,7 +332,7 @@ class WeeklyVRPSpreadStrategy(BaseOptionsStrategy):
             return intents
 
         net_credit_per_unit = short_q.bid - long_q.ask
-        min_credit = max(10.0, width * 0.10) if slot == "PRE_EXP" else max(12.0, width * 0.12)
+        min_credit = max(12.0, bar.close * 0.0005)
         if net_credit_per_unit < min_credit:
             return intents
 
@@ -339,6 +365,7 @@ class WeeklyVRPSpreadStrategy(BaseOptionsStrategy):
             ),
         ]
 
+        rv_lbl = "BlendedRV" if self.use_blended_rv else "YZ_RV"
         intents.append(
             MultiLegIntent(
                 intent_id=f"vrps-{uuid.uuid4().hex[:12]}",
@@ -349,18 +376,19 @@ class WeeklyVRPSpreadStrategy(BaseOptionsStrategy):
                 target_pnl_inr=round(target_pnl_inr, 2),
                 stop_loss_inr=round(stop_loss_inr, 2),
                 reason=(
-                    f"Weekly VRP {direction_label} [{slot}] "
-                    f"(TrueVRP={vrp*100:+.1f}%, B76_IV={iv_for_vrp*100:.1f}%, YZ_RV={rv*100:.1f}%, DTE={dte:.1f}d) "
+                    f"Weekly VRP v3 {direction_label} [{slot}] "
+                    f"(VRP={vrp*100:+.1f}%, B76_IV={iv_for_vrp*100:.1f}%, {rv_lbl}={rv*100:.1f}%, DTE={dte:.1f}d) "
                     f"SELL {int(short_q.contract.strike)}{opt_type.value} / BUY {int(long_q.contract.strike)}{opt_type.value} "
-                    f"(credit ~{net_credit_per_unit:.1f}/unit)"
+                    f"(credit ~{net_credit_per_unit:.1f}/u)"
                 ),
                 timestamp=chain.timestamp,
                 metadata={
                     "direction": direction_label,
                     "slot": slot,
                     "vrp": round(vrp, 4),
-                    "yz_rv": round(rv, 4),
+                    "rv_est": round(rv, 4),
                     "weekly_iv": round(iv_for_vrp, 4),
+                    "wing_width": width,
                     "net_credit_per_unit": round(net_credit_per_unit, 2),
                 },
             )

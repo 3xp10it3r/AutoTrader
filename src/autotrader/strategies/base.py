@@ -73,6 +73,11 @@ class BaseOptionsStrategy(ABC):
         self.square_off_time = parse_hhmm(square_off_time)
         self.limit_buffer_pct = float(limit_buffer_pct)
         self.params: dict[str, Any] = dict(params or {})
+        self._participant_oi_feed: Any = None
+
+    def set_participant_oi_feed(self, feed: Any) -> None:
+        """Attach strictly causal T-1 official NSE Participant-Wise OI feed."""
+        self._participant_oi_feed = feed
 
     def reset_session(self) -> None:
         """Reset intraday state at the start of each trading session."""
