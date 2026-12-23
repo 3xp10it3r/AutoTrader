@@ -160,10 +160,21 @@ def download_nse_bhavcopy(
     }
 
 
-def _download_bytes(url: str, timeout: int = 30) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": "AutoTrader/0.1"}, method="GET")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
+def _download_bytes(url: str, timeout: int = 45, retries: int = 4) -> bytes:
+    import time
+
+    last_exc: Exception | None = None
+    for attempt in range(retries):
+        req = urllib.request.Request(url, headers={"User-Agent": "AutoTrader/0.1"}, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read()
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            if attempt < retries - 1:
+                time.sleep(1.5 * (attempt + 1))
+    assert last_exc is not None
+    raise last_exc
 
 
 def download_hf_option_chains(
@@ -172,7 +183,7 @@ def download_hf_option_chains(
     to_expiry: str = "2026-07-31",
     out_dir: str | Path = "data/real_options/NIFTY",
     bar_minutes: int = 15,
-    max_expiries: int = 30,
+    max_expiries: int = 200,
 ) -> dict[str, Any]:
     """Download real 1-minute NSE/BSE option chains from Hugging Face and export clean CSVs.
 
@@ -206,9 +217,9 @@ def download_hf_option_chains(
     expiries = expiries[:max_expiries]
 
     # 2. Download & export spot index CSV aligned to requested window
+    spot_csv = out_path / f"{sym}_spot_{bar_minutes}m.csv"
     spot_bytes = _download_bytes(f"{HF_RAW_BASE}/index/{sym}.parquet", timeout=45)
     spot_table = pq.read_table(io.BytesIO(spot_bytes))
-    spot_csv = out_path / f"{sym}_spot_{bar_minutes}m.csv"
 
     # Compute earliest trading day we need (45 days before from_expiry for warm-up)
     min_day = (date.fromisoformat(from_expiry) - timedelta(days=45)).isoformat()
@@ -248,10 +259,17 @@ def download_hf_option_chains(
             )
             spot_rows += 1
 
-    # 3. Download each expiry parquet and export resampled option chain CSV
-    exported_files: list[str] = []
-    total_opt_rows = 0
-    for exp_str, rel_path in expiries:
+    # 3. Download each expiry parquet in parallel and export resampled option chain CSV
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _process_expiry(item: tuple[str, str]) -> tuple[str, int]:
+        exp_str, rel_path = item
+        exp_csv = out_path / f"{sym}_{exp_str}_{bar_minutes}m.csv"
+        if exp_csv.exists() and exp_csv.stat().st_size > 1000:
+            # Already downloaded — count rows quickly and resume cleanly
+            with exp_csv.open("r", encoding="utf-8") as fh:
+                return str(exp_csv), max(0, sum(1 for _ in fh) - 1)
+
         opt_bytes = _download_bytes(f"{HF_RAW_BASE}/{rel_path}", timeout=45)
         tbl = pq.read_table(io.BytesIO(opt_bytes))
         o_ts = tbl.column("timestamp").to_pylist()
@@ -263,8 +281,8 @@ def download_hf_option_chains(
         o_oi = tbl.column("open_interest").to_pylist()
         o_strike = tbl.column("strike").to_pylist()
         o_type = tbl.column("option_type").to_pylist()
+        exp_dt = date.fromisoformat(exp_str)
 
-        # Bucket by (timestamp_bucket, strike, option_type) -> keep last close, sum volume, last oi
         agg: dict[tuple[datetime, int, str], list[Any]] = {}
         for ts_val, op, hi, lo, cl, vol, oi, st, ot in zip(
             o_ts, o_open, o_high, o_low, o_close, o_vol, o_oi, o_strike, o_type
@@ -272,8 +290,7 @@ def download_hf_option_chains(
             if cl is None or float(cl) <= 0:
                 continue
             dt = ts_val.astimezone(IST)
-            # Only keep within 10 calendar days of expiry to keep CSV lean & liquid
-            if (date.fromisoformat(exp_str) - dt.date()).days > 10:
+            if (exp_dt - dt.date()).days > 14:
                 continue
             bucket_min = (dt.minute // bar_minutes) * bar_minutes
             bts = dt.replace(minute=bucket_min, second=0, microsecond=0)
@@ -289,15 +306,22 @@ def download_hf_option_chains(
                 if oi:
                     prev[5] = int(oi)
 
-        exp_csv = out_path / f"{sym}_{exp_str}_{bar_minutes}m.csv"
+        rows_written = 0
         with exp_csv.open("w", encoding="utf-8", newline="") as fh:
             w = csv.writer(fh)
             w.writerow(["timestamp", "expiry", "strike", "option_type", "open", "high", "low", "close", "volume", "oi"])
             for (bts, st, ot) in sorted(agg):
                 v = agg[(bts, st, ot)]
                 w.writerow([bts.isoformat(), exp_str, st, ot, round(v[0], 2), round(v[1], 2), round(v[2], 2), round(v[3], 2), v[4], v[5]])
-                total_opt_rows += 1
-        exported_files.append(str(exp_csv))
+                rows_written += 1
+        return str(exp_csv), rows_written
+
+    exported_files: list[str] = []
+    total_opt_rows = 0
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for csv_path_str, row_count in pool.map(_process_expiry, expiries):
+            exported_files.append(csv_path_str)
+            total_opt_rows += row_count
 
     return {
         "source": f"huggingface:{HF_DATASET}",
@@ -320,16 +344,34 @@ def load_real_option_sessions(
     lot_size: int | None = None,
     min_dte_days: int = 0,
     estimated_half_spread_pct: float = 0.0035,
+    vix_csv: str | Path | None = None,
+    max_moneyness_pct: float = 0.055,
+    bar_suffix: str | None = None,
 ) -> list[list[tuple[UnderlyingBar, OptionChain]]]:
     """Load real historical spot + real exchange option CSVs into replayable sessions.
 
     Computes real implied volatility & Black-Scholes Greeks directly from the ACTUAL
-    exchange traded option prices (NOT reconstructed from India VIX!).
+    exchange traded option prices (NOT reconstructed from India VIX!). If `vix_csv`
+    is supplied, `bar.iv` carries real India VIX while each contract `quote.iv`
+    carries its own real market-implied volatility.
     """
     spec = DEFAULT_SPECS.get(underlying.upper(), DEFAULT_SPECS["NIFTY"])
     exch = exchange or str(spec["exchange"])
     lot = lot_size or int(spec["lot_size"])
     sym = underlying.upper()
+
+    # Optional India VIX daily lookup
+    vix_by_day: dict[date, float] = {}
+    if vix_csv and Path(vix_csv).exists():
+        with Path(vix_csv).open("r", encoding="utf-8", newline="") as fh:
+            for r in csv.DictReader(fh):
+                try:
+                    d_v = datetime.fromisoformat(r["timestamp"]).date()
+                    iv_v = float(r.get("iv") or 0.0)
+                    if iv_v > 0:
+                        vix_by_day[d_v] = iv_v
+                except (KeyError, ValueError):
+                    continue
 
     # 1. Load spot bars
     spot_by_ts: dict[datetime, UnderlyingBar] = {}
@@ -349,8 +391,9 @@ def load_real_option_sessions(
 
     # 2. Load option rows indexed by (timestamp, expiry)
     opt_dir = Path(option_csv_dir)
+    pattern = f"{sym}_*_{bar_suffix}.csv" if bar_suffix else f"{sym}_*_*.csv"
     csv_files = sorted(
-        p for p in opt_dir.glob(f"{sym}_*_*.csv") if "_spot_" not in p.name
+        p for p in opt_dir.glob(pattern) if "_spot_" not in p.name
     )
     chains_raw: dict[tuple[datetime, date], list[tuple[float, OptionType, float, int, int]]] = {}
     for cf in csv_files:
@@ -400,8 +443,7 @@ def load_real_option_sessions(
         quotes: dict[tuple[float, OptionType], OptionQuote] = {}
         atm_ivs: list[float] = []
         for strike, opt_type, close_px, vol, oi in raw_legs:
-            # Keep strikes within +/- 8% of spot to keep Greeks computation fast & focused
-            if abs(strike - bar.close) / bar.close > 0.08:
+            if abs(strike - bar.close) / bar.close > max_moneyness_pct:
                 continue
             contract = OptionContract(
                 tradingsymbol=format_kite_option_symbol(sym, chosen_exp, strike, opt_type),
@@ -439,6 +481,7 @@ def load_real_option_sessions(
         if not quotes:
             continue
         atm_iv = round(sum(atm_ivs) / len(atm_ivs), 4) if atm_ivs else 0.14
+        bar_vix = vix_by_day.get(ts.date(), atm_iv)
         enriched_bar = UnderlyingBar(
             timestamp=bar.timestamp,
             open=bar.open,
@@ -447,7 +490,7 @@ def load_real_option_sessions(
             close=bar.close,
             volume=bar.volume,
             vwap=bar.close,
-            iv=atm_iv,
+            iv=bar_vix,
         )
         chain = OptionChain(
             underlying=sym,

@@ -104,32 +104,43 @@ def implied_volatility(
     time_to_expiry_years: float,
     option_type: OptionType,
     risk_free_rate: float = 0.065,
-    tol: float = 1e-5,
-    max_iter: int = 80,
+    tol: float = 1e-4,
+    max_iter: int = 35,
 ) -> float:
-    """Solve Black-Scholes implied volatility using safeguarded bisection."""
-    if market_price <= 0 or time_to_expiry_years <= 1e-9:
+    """Solve Black-Scholes implied volatility using safeguarded Newton-Raphson + bisection."""
+    if market_price <= 0 or time_to_expiry_years <= 1e-9 or spot <= 0 or strike <= 0:
         return 0.0
 
+    disc = math.exp(-risk_free_rate * time_to_expiry_years)
     intrinsic = (
-        max(0.0, spot - strike * math.exp(-risk_free_rate * time_to_expiry_years))
+        max(0.0, spot - strike * disc)
         if option_type == OptionType.CE
-        else max(0.0, strike * math.exp(-risk_free_rate * time_to_expiry_years) - spot)
+        else max(0.0, strike * disc - spot)
     )
-    if market_price <= intrinsic:
+    if market_price <= intrinsic + 1e-6:
         return 0.01
 
-    low, high = 0.01, 4.0
+    low, high = 0.01, 3.5
+    sigma = 0.16  # Realistic Indian index starting guess
     for _ in range(max_iter):
-        mid = 0.5 * (low + high)
-        price = bs_price_and_greeks(
-            spot, strike, time_to_expiry_years, mid, option_type, risk_free_rate
-        ).price
-        diff = price - market_price
+        res = bs_price_and_greeks(
+            spot, strike, time_to_expiry_years, sigma, option_type, risk_free_rate
+        )
+        diff = res.price - market_price
         if abs(diff) < tol:
-            return mid
+            return sigma
         if diff > 0:
-            high = mid
+            high = sigma
         else:
-            low = mid
+            low = sigma
+
+        vega = res.vega_per_pct * 100.0  # dPrice / dSigma
+        if vega > 1e-4:
+            cand = sigma - diff / vega
+            if low < cand < high:
+                sigma = cand
+                continue
+        sigma = 0.5 * (low + high)
+        if high - low < 1e-4:
+            return sigma
     return 0.5 * (low + high)

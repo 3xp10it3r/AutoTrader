@@ -29,6 +29,7 @@ from autotrader.models import (
     Side,
     UnderlyingBar,
 )
+from autotrader.risk.regime import VIXRegimeFilter
 from autotrader.strategies.base import (
     BaseOptionsStrategy,
     make_client_tag,
@@ -67,6 +68,11 @@ class WeeklyVRPCondorStrategy(BaseOptionsStrategy):
         # Mon morning for NIFTY (Tue expiry), Wed morning for SENSEX (Thu expiry) — zero weekend gap risk.
         self.pre_expiry_only = bool(self.params.get("pre_expiry_only", True))
 
+        self._vix_filter = VIXRegimeFilter(
+            min_vix=self.min_vix,
+            max_vix=self.max_vix,
+            max_vix_spike_ratio=float(self.params.get("max_vix_spike_ratio", 1.15)),
+        )
         self._daily_closes: list[float] = []
         self._last_day: date | None = None
         self._last_bar_close: float | None = None
@@ -77,6 +83,7 @@ class WeeklyVRPCondorStrategy(BaseOptionsStrategy):
 
     def _update_daily_history(self, bar: UnderlyingBar) -> None:
         bar_day = bar.timestamp.date()
+        self._vix_filter.update(bar_day, bar.iv)
         if self._last_day is not None and bar_day != self._last_day and self._last_bar_close is not None:
             self._daily_closes.append(self._last_bar_close)
             if len(self._daily_closes) > 120:
@@ -149,7 +156,7 @@ class WeeklyVRPCondorStrategy(BaseOptionsStrategy):
 
         if slot_key in self._traded_slots:
             return intents
-        if not (self.min_vix <= bar.iv <= self.max_vix):
+        if not self._vix_filter.check_short_vol_entry(bar.iv).allowed:
             return intents
 
         rv = self._realized_vol()

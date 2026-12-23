@@ -45,17 +45,20 @@ class CapitalConfig:
 @dataclass
 class RiskConfig:
     max_daily_loss_inr: float = 5_000.0
-    max_risk_per_trade_inr: float = 3_000.0
+    max_risk_per_trade_inr: float = 12_000.0
     max_order_value_inr: float = 150_000.0
     max_lots_per_trade: int = 2
     max_open_positions: int = 1
     max_trades_per_day: int = 3
     require_defined_risk: bool = True
-    max_bid_ask_spread_pct: float = 2.5
+    max_bid_ask_spread_pct: float = 3.5
     max_orders_per_second: int = 5
     max_orders_per_minute: int = 120
     limit_price_buffer_pct: float = 0.75
     market_protection_pct: int = -1
+    enable_event_blackout: bool = True
+    event_blackout_buffer_days: int = 1
+    blackout_dates: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -230,6 +233,9 @@ def load_config(
         max_orders_per_minute=int(risk_raw.get("max_orders_per_minute", 120)),
         limit_price_buffer_pct=float(risk_raw.get("limit_price_buffer_pct", 0.75)),
         market_protection_pct=int(risk_raw.get("market_protection_pct", -1)),
+        enable_event_blackout=bool(risk_raw.get("enable_event_blackout", True)),
+        event_blackout_buffer_days=int(risk_raw.get("event_blackout_buffer_days", 1)),
+        blackout_dates=[str(x) for x in risk_raw.get("blackout_dates", [])],
     )
 
     strat_raw = data.get("strategy", {})

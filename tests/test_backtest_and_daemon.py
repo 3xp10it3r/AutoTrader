@@ -18,7 +18,7 @@ from autotrader.service.daemon import AutoTraderDaemon
 def test_compare_all_baseline_strategies() -> None:
     cfg = load_config(mode_override="PAPER")
     reports = compare_strategies(cfg, num_days=12, seed=42)
-    assert len(reports) == 7
+    assert len(reports) == 9
     names = {r.strategy_name for r in reports}
     assert names == {
         "iron_condor",
@@ -28,6 +28,8 @@ def test_compare_all_baseline_strategies() -> None:
         "weekly_vrp_condor",
         "monthly_vrp_condor",
         "swing_trend_debit",
+        "vix_crush_put_spread",
+        "trend_pullback_debit",
     }
     for r in reports:
         assert r.sessions_tested == 12

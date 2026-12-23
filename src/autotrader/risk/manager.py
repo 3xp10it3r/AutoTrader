@@ -17,6 +17,7 @@ from autotrader.models import (
     OptionChain,
     OrderType,
 )
+from autotrader.risk.regime import EventBlackoutCalendar
 from autotrader.strategies.base import parse_hhmm
 
 
@@ -71,6 +72,10 @@ class RiskManager:
             max_per_second=cfg.risk.max_orders_per_second,
             max_per_minute=cfg.risk.max_orders_per_minute,
         )
+        self.event_calendar = EventBlackoutCalendar(
+            extra_dates=cfg.risk.blackout_dates,
+            buffer_days_before=cfg.risk.event_blackout_buffer_days,
+        )
 
     def evaluate_intent(
         self,
@@ -109,6 +114,11 @@ class RiskManager:
         # --- ENTRY-ONLY GUARDRAILS ---
         if kill_switch_active:
             violations.append("KILL SWITCH IS ACTIVE — all new entries blocked.")
+
+        if self.cfg.risk.enable_event_blackout:
+            ev_check = self.event_calendar.check_date(ts.date())
+            if not ev_check.allowed:
+                violations.append(ev_check.reason)
 
         t_hhmm = ts.time().replace(second=0, microsecond=0)
         if not (self.market_open <= t_hhmm <= self.entry_cutoff):

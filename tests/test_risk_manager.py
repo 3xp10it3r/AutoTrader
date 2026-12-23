@@ -168,3 +168,42 @@ def test_live_mode_interlocks_block_missing_credentials_and_static_ip() -> None:
     cfg.kite.access_token = "demo_token"
     cfg.kite.expected_static_ip = "203.0.113.10"
     assert cfg.validate_live_interlocks() == []
+
+
+def test_event_blackout_blocks_entry_on_budget_day_but_allows_exit() -> None:
+    from autotrader.risk.regime import VIXRegimeFilter
+
+    cfg = load_config(mode_override="PAPER")
+    rm = RiskManager(cfg)
+    # 2026-02-01 is Indian Union Budget day in DEFAULT_INDIA_EVENT_DATES
+    budget_ts = datetime(2026, 2, 1, 10, 0, tzinfo=IST)
+    bar = UnderlyingBar(timestamp=budget_ts, open=24500, high=24540, low=24480, close=24510, volume=100000, vwap=24505, iv=0.16)
+    chain = build_option_chain_from_bar(bar, underlying="NIFTY", lot_size=65, strike_step=50)
+    entry = _make_spread_intent(chain, budget_ts, include_hedge=True)
+
+    res = rm.evaluate_intent(entry, chain, [], 0.0, 0, kill_switch_active=False, now=budget_ts)
+    assert not res.allowed
+    assert any("Event blackout" in v for v in res.violations)
+
+    # Exits MUST still be allowed on event blackout days
+    exit_intent = MultiLegIntent(
+        intent_id="exit-budget",
+        strategy_name="test_spread",
+        action=IntentAction.EXIT,
+        legs=entry.legs,
+        max_defined_loss_inr=0.0,
+        reason="exit on budget day",
+        timestamp=budget_ts,
+        structure_id="str-1",
+    )
+    assert rm.evaluate_intent(exit_intent, chain, [], 0.0, 0, kill_switch_active=False, now=budget_ts).allowed
+
+    # VIXRegimeFilter checks
+    vf = VIXRegimeFilter(min_vix=0.11, max_vix=0.24, max_vix_spike_ratio=1.15)
+    for day_i in range(1, 8):
+        vf.update(date(2026, 5, day_i), 0.13)
+    assert vf.check_short_vol_entry(0.135).allowed
+    assert not vf.check_short_vol_entry(0.09).allowed   # Too compressed
+    assert not vf.check_short_vol_entry(0.28).allowed   # Panic VIX
+    assert not vf.check_short_vol_entry(0.17).allowed   # +31% spike velocity > 1.15x
+

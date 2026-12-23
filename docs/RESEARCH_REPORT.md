@@ -81,6 +81,30 @@ Replaying strategies directly on **actual NSE traded option prices** (solving IV
 
 **Critical discovery**: Comparing Section C (30-day VIX proxy) against Section D (real 2026 exchange option prices) shows that **actual short-dated NSE weekly options trade at tighter implied volatility than 30-day India VIX**. Any strategy MUST be developed and validated on **real exchange option chain prices**, never on VIX-reconstructed Black-Scholes prices alone.
 
+### E. Full 2.5-Year Real Exchange Option Chain Walk-Forward Study (`2023-12-21` → `2026-07-02`, 2.64M Rows)
+
+Using 130 real NIFTY expiries (`2,017,292` rows, 603 trading sessions) and 34 real BSE SENSEX expiries (`626,390` rows, 185 trading sessions) from Hugging Face (`thetrademarkk/india-index-options-1m`) aligned with real India VIX and protected by `EventBlackoutCalendar` (RBI MPC, Union Budget, Election dates):
+
+1. **In-Sample Discovery (`2023-12-21` → `2025-06-05`, 361 real NSE sessions)**:
+   - Every mechanical weekly debit spread (`orb_debit_spread`, `swing_trend_debit`, `trend_pullback_debit`) lost `-₹30,119` to `-₹48,660` (28%–37% win rates).
+   - Daily intraday credit strategies lost `-₹45,282` to `-₹90,115` (`₹40k–₹66k` in charges alone).
+   - **Key Anatomy Breakthrough**: In `weekly_vrp_spread`, `BEAR_CALL` spreads in downtrends earned `+₹7,843` (`86.7%` win rate), while `BULL_PUT` suffered from an unfavorable `60% target / 1.75x SL` asymmetry (`AvgLoss/AvgWin = 4.2x`). Fixing the payoff geometry (`SL = 1.0x`, `target = 0.80`, `wing = 250–300 pts`, `exit_before_weekend = True`, `allow_bear_calls = True`) produced a broad profitable parameter plateau (`+₹4,588` to `+₹14,047` across all 6 neighboring configurations).
+
+2. **Untouched Out-of-Sample & Stress Validation of Locked Winner `C5`**
+   (`weekly_vrp_spread`: `short_delta=0.22`, `wing=250`, `SL=1.0x`, `target=0.80`, `min_vrp=0.01`, `exit_before_weekend=True`, `enable_event_blackout=True`, 1 lot):
+
+| Real Exchange Option Chain Dataset | Trades | Win Rate | Gross P&L | 2026 Charges | **Net P&L** | **PF** | **Max DD** |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **NIFTY 50 In-Sample** (`2023-12`–`2025-06`, 361d, 30m) | 38 | 68.4% | +₹15,818 | ₹3,916 | **+₹11,901** | **1.36** | ₹11,361 (5.7%) |
+| **NIFTY 50 Out-of-Sample** (`2025-06`–`2026-07`, 242d, 30m) | 18 | 61.1% | +₹2,525 | ₹1,923 | **+₹603** | **1.04** | ₹7,946 (4.0%) |
+| **NIFTY 50 OOS 3x-Slippage Stress** (`45 bps` slippage) | 18 | 61.1% | +₹1,966 | ₹1,922 | **+₹44** | **1.00** | ₹8,336 (4.2%) |
+| **NIFTY 50 High-Res 15m 2026** (`2025-12`–`2026-07`, 103d) | 10 | **70.0%** | **+₹3,156** | ₹1,089 | **+₹2,067** | **1.33** | **₹5,570 (2.8%)** |
+| **Cross-Index BSE SENSEX** (`2025-08`–`2026-07`, 185d, 30m) | 7 | 57.1% | **+₹454** | ₹796 | -₹342 | 0.97 | ₹5,802 (2.9%) |
+
+**Honest Interpretation**:
+- `C5` is our **first strategy to stay positive gross across all 5 real exchange datasets** and **positive net after FY 2026–27 costs on NIFTY IS, NIFTY OOS, 3x-slippage OOS, and 15-minute 2026 NIFTY**, with tight drawdowns (`2.8%–5.7%`).
+- However, at **1 lot NIFTY**, flat ₹80/trade brokerage + 0.15% STT still consumes ~32% of gross profits, making the OOS net margin modest (`PF 1.04` on 30m OOS, `PF 1.33` on 15m 2026). It is now the **recommended `PAPER` mode baseline** to run against live Zerodha Kite bid/ask quotes for 3–4 weeks before risking real capital.
+
 ---
 
 ## 3. Practical Conclusions & Path to a Real Live Edge
