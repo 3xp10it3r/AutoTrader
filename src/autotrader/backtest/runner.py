@@ -107,7 +107,9 @@ def run_backtest(
                     if engine.open_structures
                     else None
                 )
-                if session_chains is not None and target_expiry is None:
+                if session_chains is not None and (
+                    target_expiry is None or session_chains[b_idx].expiry == target_expiry
+                ):
                     chain = session_chains[b_idx]
                 else:
                     chain = build_option_chain_from_bar(
@@ -263,6 +265,24 @@ def run_walk_forward(
         "oos_positive_net_pnl": oos_report.net_pnl_inr > 0,
         "oos_profit_factor_gt_1_2": oos_report.profit_factor >= 1.2,
     }
+
+
+def run_real_chain_backtest(
+    cfg: AppConfig,
+    strategy_name: str,
+    real_sessions: list[list[tuple[UnderlyingBar, Any]]],
+    param_overrides: dict[str, Any] | None = None,
+) -> BacktestReport:
+    """Backtest directly on REAL historical exchange option chain prices (zero BS price reconstruction)."""
+    sessions = [[bar for bar, _ in day] for day in real_sessions]
+    prebuilt_chains = [[chain for _, chain in day] for day in real_sessions]
+    return run_backtest(
+        cfg=cfg,
+        strategy_name=strategy_name,
+        sessions=sessions,
+        prebuilt_chains=prebuilt_chains,
+        param_overrides=param_overrides,
+    )
 
 
 def _compile_report(

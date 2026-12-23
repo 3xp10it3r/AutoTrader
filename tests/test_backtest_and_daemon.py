@@ -6,10 +6,11 @@ import csv
 from datetime import date
 from pathlib import Path
 
-from autotrader.backtest.runner import compare_strategies, run_walk_forward
+from autotrader.backtest.runner import compare_strategies, run_real_chain_backtest, run_walk_forward
 from autotrader.config import load_config
 from autotrader.data.instruments import next_monthly_expiry
-from autotrader.data.market_sim import generate_synthetic_sessions
+from autotrader.data.market_sim import build_option_chain_from_bar, generate_synthetic_sessions
+from autotrader.data.option_chains import load_real_option_sessions
 from autotrader.execution.ledger import TradeLedger
 from autotrader.service.daemon import AutoTraderDaemon
 
@@ -79,3 +80,33 @@ def test_paper_daemon_persists_session_and_reconciles(tmp_path: Path) -> None:
         assert len(ledger.recent_closed_trades()) >= 1
     finally:
         ledger.close()
+
+
+def test_load_and_backtest_real_option_chain_csvs(tmp_path: Path) -> None:
+    # Write a minimal real-format spot CSV and option chain CSV and verify end-to-end replay
+    sessions = generate_synthetic_sessions(num_days=2, bar_minutes=30, seed=11)
+    spot_csv = tmp_path / "NIFTY_spot_30m.csv"
+    with spot_csv.open("w", encoding="utf-8", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["timestamp", "open", "high", "low", "close", "volume"])
+        for day in sessions:
+            for b in day:
+                w.writerow([b.timestamp.isoformat(), b.open, b.high, b.low, b.close, b.volume])
+
+    opt_csv = tmp_path / "NIFTY_2026-09-08_30m.csv"
+    with opt_csv.open("w", encoding="utf-8", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["timestamp", "expiry", "strike", "option_type", "open", "high", "low", "close", "volume", "oi"])
+        for day in sessions:
+            for b in day:
+                ch = build_option_chain_from_bar(b, underlying="NIFTY", lot_size=65, strike_step=50)
+                for (st, ot), q in ch.quotes.items():
+                    w.writerow([b.timestamp.isoformat(), ch.expiry.isoformat(), int(st), ot.value, q.ltp, q.ltp, q.ltp, q.ltp, q.volume, q.oi])
+
+    real_sessions = load_real_option_sessions(spot_csv, tmp_path, underlying="NIFTY", exchange="NFO", lot_size=65)
+    assert len(real_sessions) == 2
+    cfg = load_config(mode_override="PAPER")
+    rep = run_real_chain_backtest(cfg, strategy_name="iron_condor", real_sessions=real_sessions)
+    assert rep.sessions_tested == 2
+    assert rep.total_trades >= 1
+

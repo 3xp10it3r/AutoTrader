@@ -8,10 +8,20 @@ import sys
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
-from autotrader.backtest.runner import compare_strategies, run_backtest, run_walk_forward
+from autotrader.backtest.runner import (
+    compare_strategies,
+    run_backtest,
+    run_real_chain_backtest,
+    run_walk_forward,
+)
 from autotrader.broker.kite import build_kite_login_url, exchange_kite_request_token
 from autotrader.config import load_config
 from autotrader.data.fetcher import fetch_kite_history, fetch_public_history
+from autotrader.data.option_chains import (
+    download_hf_option_chains,
+    download_nse_bhavcopy,
+    load_real_option_sessions,
+)
 from autotrader.execution.ledger import TradeLedger
 from autotrader.mcp.server import AutoTraderMCPServer
 from autotrader.service.daemon import AutoTraderDaemon
@@ -43,6 +53,25 @@ def main(argv: list[str] | None = None) -> int:
     p_pub.add_argument("--range", dest="range_str", default="730d", help="e.g. 60d, 730d, 5y")
     p_pub.add_argument("--out", default="data/nifty_60m_2y.csv", help="Output CSV path")
 
+    p_bhav = sub.add_parser(
+        "fetch-nse-bhavcopy",
+        help="Download official NSE India UDiFF F&O Bhavcopy daily option chain CSVs",
+    )
+    p_bhav.add_argument("--underlying", default="NIFTY", help="NIFTY or BANKNIFTY")
+    p_bhav.add_argument("--from-date", required=True, help="YYYY-MM-DD (>= 2024-01-01)")
+    p_bhav.add_argument("--to-date", required=True, help="YYYY-MM-DD")
+    p_bhav.add_argument("--out", default="data/nse_bhavcopy/nifty_bhavcopy.csv")
+
+    p_hf = sub.add_parser(
+        "fetch-hf-options",
+        help="Download real 1-minute NSE/BSE option chains from Hugging Face and export CSVs",
+    )
+    p_hf.add_argument("--underlying", default="NIFTY", help="NIFTY, BANKNIFTY, or SENSEX")
+    p_hf.add_argument("--from-expiry", default="2026-01-01", help="YYYY-MM-DD")
+    p_hf.add_argument("--to-expiry", default="2026-07-31", help="YYYY-MM-DD")
+    p_hf.add_argument("--bar-minutes", type=int, default=15, help="1, 5, or 15")
+    p_hf.add_argument("--out-dir", default="data/real_options/NIFTY")
+
     p_kh = sub.add_parser(
         "fetch-kite-history",
         help="Download official historical candles via Zerodha Kite Connect v3 API",
@@ -58,6 +87,14 @@ def main(argv: list[str] | None = None) -> int:
     p_bt.add_argument("--days", type=int, default=30, help="Number of synthetic sessions")
     p_bt.add_argument("--seed", type=int, default=42, help="Synthetic RNG seed")
     p_bt.add_argument("--csv", default=None, help="Path to real historical intraday CSV")
+
+    p_rbt = sub.add_parser(
+        "backtest-real-options",
+        help="Backtest directly on REAL downloaded NSE option chain CSVs (no BS price reconstruction)",
+    )
+    p_rbt.add_argument("--strategy", required=True, help="Strategy name")
+    p_rbt.add_argument("--spot-csv", required=True, help="Spot CSV exported by fetch-hf-options")
+    p_rbt.add_argument("--options-dir", required=True, help="Directory with expiry option CSVs")
 
     p_cmp = sub.add_parser("compare", help="Compare all strategies side-by-side")
     p_cmp.add_argument("--days", type=int, default=30)
@@ -113,6 +150,29 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
+    if args.command == "fetch-nse-bhavcopy":
+        _print_json(
+            download_nse_bhavcopy(
+                from_date=date.fromisoformat(args.from_date),
+                to_date=date.fromisoformat(args.to_date),
+                underlying=args.underlying,
+                out_csv=args.out,
+            )
+        )
+        return 0
+
+    if args.command == "fetch-hf-options":
+        _print_json(
+            download_hf_option_chains(
+                underlying=args.underlying,
+                from_expiry=args.from_expiry,
+                to_expiry=args.to_expiry,
+                out_dir=args.out_dir,
+                bar_minutes=args.bar_minutes,
+            )
+        )
+        return 0
+
     if args.command == "fetch-kite-history":
         _print_json(
             fetch_kite_history(
@@ -133,6 +193,22 @@ def main(argv: list[str] | None = None) -> int:
             num_days=args.days,
             seed=args.seed,
             csv_path=args.csv,
+        )
+        _print_json(report.summary_dict())
+        return 0
+
+    if args.command == "backtest-real-options":
+        real_sessions = load_real_option_sessions(
+            spot_csv=args.spot_csv,
+            option_csv_dir=args.options_dir,
+            underlying=cfg.market.underlying,
+            exchange=cfg.market.exchange,
+            lot_size=cfg.market.lot_size,
+        )
+        report = run_real_chain_backtest(
+            cfg=cfg,
+            strategy_name=args.strategy,
+            real_sessions=real_sessions,
         )
         _print_json(report.summary_dict())
         return 0

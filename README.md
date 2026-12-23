@@ -80,13 +80,18 @@ PYTHONPATH=src python3 -m autotrader.cli walk-forward --strategy weekly_vrp_cond
 # 4. Compare all strategies side-by-side on real or synthetic sessions
 PYTHONPATH=src python3 -m autotrader.cli compare --csv data/nifty_5m_60d.csv
 
-# 5. (Optional) Download official candles via Kite Connect v3 once your API token is active
+# 5. Download REAL historical NSE option chain CSVs (official Bhavcopy + 1m/15m Hugging Face chains)
+PYTHONPATH=src python3 -m autotrader.cli fetch-nse-bhavcopy --underlying NIFTY --from-date 2026-11-01 --to-date 2026-12-22 --out data/nse_bhavcopy/nifty_bhavcopy.csv
+PYTHONPATH=src python3 -m autotrader.cli fetch-hf-options --underlying NIFTY --from-expiry 2026-01-01 --to-expiry 2026-07-31 --bar-minutes 15 --out-dir data/real_options/NIFTY
+PYTHONPATH=src python3 -m autotrader.cli backtest-real-options --strategy weekly_vrp_condor --spot-csv data/real_options/NIFTY/NIFTY_spot_15m.csv --options-dir data/real_options/NIFTY
+
+# 6. (Optional) Download official candles via Kite Connect v3 once your API token is active
 PYTHONPATH=src python3 -m autotrader.cli fetch-kite-history --token 256265 --from-date 2026-01-01 --to-date 2026-12-23 --interval 5minute --out data/kite_nifty_5m.csv
 
-# 6. Run a full automated PAPER session (persists orders, fills & P&L to data/autotrader.db)
+# 7. Run a full automated PAPER session (persists orders, fills & P&L to data/autotrader.db)
 PYTHONPATH=src python3 -m autotrader.cli paper --strategy iron_condor
 
-# 7. Inspect live system status & SQLite ledger
+# 8. Inspect live system status & SQLite ledger
 PYTHONPATH=src python3 -m autotrader.cli status
 ```
 

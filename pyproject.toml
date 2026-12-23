@@ -15,6 +15,9 @@ kite = [
     "kiteconnect>=5.0.1",
     "websocket-client>=1.7.0",
 ]
+data = [
+    "pyarrow>=15.0",
+]
 dev = [
     "pytest>=8.0",
 ]

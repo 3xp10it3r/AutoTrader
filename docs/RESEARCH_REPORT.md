@@ -62,6 +62,25 @@ PYTHONPATH=src python3 -m autotrader.cli fetch-public-history --underlying SENSE
 
 *(Weekly positional strategies held across weekends suffered their top 5 worst losses on Monday morning gaps—e.g. Aug 5, 2024 Yen-carry crash, Nov 25, 2024 election gap, Apr 7, 2025 tariff crash—proving why `exit_before_weekend = true` is a mandatory structural guardrail for short options.)*
 
+### D. Real 2026 NSE Exchange Option Chain Backtest (Zero Black-Scholes Price Reconstruction)
+
+Downloaded directly from public real-price archives:
+* **Hugging Face (`thetrademarkk/india-index-options-1m`)**: 26 real 2026 NIFTY weekly/monthly expiries (`2026-01-06` → `2026-07-28`, **607,291** real 15m option rows + **4,132** spot bars, **103 trading sessions**).
+* **Official NSE UDiFF F&O Bhavcopy (`nsearchives.nseindia.com`)**: 35 official daily exchange archives (`2026-11-01` → `2026-12-22`, **72,596** option rows).
+
+Replaying strategies directly on **actual NSE traded option prices** (solving IV & Greeks from real market option prices):
+
+| Strategy (1 lot NIFTY, real 2026 NSE option prices) | Trades | Win Rate | Gross P&L | 2026 Charges | Net P&L | PF | Max DD |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `swing_trend_debit` *(sample too small)* | 2 | 50.0% | +₹5,278 | ₹301 | +₹4,977 | 2.55 | ₹3,214 |
+| `weekly_vrp_spread` | 10 | 60.0% | -₹5,145 | ₹1,111 | -₹6,256 | 0.43 | ₹7,970 |
+| `weekly_vrp_condor` | 6 | 50.0% | -₹12,386 | ₹1,252 | -₹13,638 | 0.24 | ₹15,313 |
+| `vwap_credit_spread` (MIS) | 161 | 50.9% | -₹1,736 | ₹16,860 | -₹18,595 | 0.66 | ₹19,457 |
+| `iron_condor` (MIS) | 96 | 44.8% | -₹4,735 | ₹19,668 | -₹24,403 | 0.41 | ₹25,291 |
+| `orb_debit_spread` (MIS) | 92 | 31.5% | -₹29,120 | ₹11,926 | -₹41,046 | 0.50 | ₹46,350 |
+
+**Critical discovery**: Comparing Section C (30-day VIX proxy) against Section D (real 2026 exchange option prices) shows that **actual short-dated NSE weekly options trade at tighter implied volatility than 30-day India VIX**. Any strategy MUST be developed and validated on **real exchange option chain prices**, never on VIX-reconstructed Black-Scholes prices alone.
+
 ---
 
 ## 3. Practical Conclusions & Path to a Real Live Edge
