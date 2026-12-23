@@ -12,11 +12,13 @@ from autotrader.backtest.runner import (
     compare_strategies,
     run_backtest,
     run_real_chain_backtest,
+    run_rolling_walk_forward,
     run_walk_forward,
 )
 from autotrader.broker.kite import build_kite_login_url, exchange_kite_request_token
 from autotrader.config import load_config
 from autotrader.data.fetcher import fetch_kite_history, fetch_public_history
+from autotrader.data.oi_analytics import download_nse_participant_oi
 from autotrader.data.option_chains import (
     download_hf_option_chains,
     download_nse_bhavcopy,
@@ -62,6 +64,14 @@ def main(argv: list[str] | None = None) -> int:
     p_bhav.add_argument("--to-date", required=True, help="YYYY-MM-DD")
     p_bhav.add_argument("--out", default="data/nse_bhavcopy/nifty_bhavcopy.csv")
 
+    p_poi = sub.add_parser(
+        "fetch-participant-oi",
+        help="Download official NSE daily Participant-Wise F&O Open Interest (FII/DII/Pro/Client)",
+    )
+    p_poi.add_argument("--from-date", required=True, help="YYYY-MM-DD")
+    p_poi.add_argument("--to-date", required=True, help="YYYY-MM-DD")
+    p_poi.add_argument("--out", default="data/nse_participant_oi.csv")
+
     p_hf = sub.add_parser(
         "fetch-hf-options",
         help="Download real 1-minute NSE/BSE option chains from Hugging Face and export CSVs",
@@ -90,11 +100,23 @@ def main(argv: list[str] | None = None) -> int:
 
     p_rbt = sub.add_parser(
         "backtest-real-options",
-        help="Backtest directly on REAL downloaded NSE option chain CSVs (no BS price reconstruction)",
+        help="Backtest directly on REAL downloaded NSE option chain CSVs (Black-76 + intrabar OHLC)",
     )
     p_rbt.add_argument("--strategy", required=True, help="Strategy name")
     p_rbt.add_argument("--spot-csv", required=True, help="Spot CSV exported by fetch-hf-options")
     p_rbt.add_argument("--options-dir", required=True, help="Directory with expiry option CSVs")
+    p_rbt.add_argument("--vix-csv", default=None, help="Optional India VIX CSV (lagged T-1)")
+    p_rbt.add_argument("--historical-lots", action="store_true", help="Use historical NSE lot sizes")
+
+    p_rwf = sub.add_parser(
+        "rolling-walk-forward",
+        help="Run purged rolling multi-fold walk-forward on real NSE option chain CSVs",
+    )
+    p_rwf.add_argument("--strategy", required=True, help="Strategy name")
+    p_rwf.add_argument("--spot-csv", required=True, help="Spot CSV exported by fetch-hf-options")
+    p_rwf.add_argument("--options-dir", required=True, help="Directory with expiry option CSVs")
+    p_rwf.add_argument("--vix-csv", default=None, help="Optional India VIX CSV (lagged T-1)")
+    p_rwf.add_argument("--folds", type=int, default=4, help="Number of OOS folds")
 
     p_cmp = sub.add_parser("compare", help="Compare all strategies side-by-side")
     p_cmp.add_argument("--days", type=int, default=30)
@@ -112,6 +134,13 @@ def main(argv: list[str] | None = None) -> int:
     p_paper = sub.add_parser("paper", help="Run a simulated automated PAPER trading session")
     p_paper.add_argument("--strategy", default=None)
     p_paper.add_argument("--seed", type=int, default=101)
+
+    p_prec = sub.add_parser(
+        "paper-record",
+        help="Run PAPER trading on LIVE Kite multi-expiry quotes while recording real bid/ask & OI",
+    )
+    p_prec.add_argument("--strategy", default=None)
+    p_prec.add_argument("--max-cycles", type=int, default=None)
 
     p_live = sub.add_parser("live", help="Start autonomous LIVE Kite loop (requires safety interlocks)")
     p_live.add_argument("--strategy", default=None)
@@ -161,6 +190,16 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
+    if args.command == "fetch-participant-oi":
+        _print_json(
+            download_nse_participant_oi(
+                from_date=date.fromisoformat(args.from_date),
+                to_date=date.fromisoformat(args.to_date),
+                out_csv=args.out,
+            )
+        )
+        return 0
+
     if args.command == "fetch-hf-options":
         _print_json(
             download_hf_option_chains(
@@ -204,6 +243,8 @@ def main(argv: list[str] | None = None) -> int:
             underlying=cfg.market.underlying,
             exchange=cfg.market.exchange,
             lot_size=cfg.market.lot_size,
+            vix_csv=args.vix_csv,
+            use_historical_lot_sizes=bool(args.historical_lots),
         )
         report = run_real_chain_backtest(
             cfg=cfg,
@@ -211,6 +252,25 @@ def main(argv: list[str] | None = None) -> int:
             real_sessions=real_sessions,
         )
         _print_json(report.summary_dict())
+        return 0
+
+    if args.command == "rolling-walk-forward":
+        real_sessions = load_real_option_sessions(
+            spot_csv=args.spot_csv,
+            option_csv_dir=args.options_dir,
+            underlying=cfg.market.underlying,
+            exchange=cfg.market.exchange,
+            lot_size=cfg.market.lot_size,
+            vix_csv=args.vix_csv,
+        )
+        _print_json(
+            run_rolling_walk_forward(
+                cfg=cfg,
+                strategy_name=args.strategy,
+                real_sessions=real_sessions,
+                num_folds=args.folds,
+            )
+        )
         return 0
 
     if args.command == "compare":
@@ -234,6 +294,15 @@ def main(argv: list[str] | None = None) -> int:
         daemon = AutoTraderDaemon(paper_cfg, strategy_name=args.strategy)
         try:
             _print_json(daemon.run_simulated_paper_session(seed=args.seed))
+        finally:
+            daemon.close()
+        return 0
+
+    if args.command == "paper-record":
+        paper_cfg = load_config(config_path=args.config, mode_override="PAPER")
+        daemon = AutoTraderDaemon(paper_cfg, strategy_name=args.strategy)
+        try:
+            _print_json(daemon.run_kite_paper_recorder(max_cycles=args.max_cycles))
         finally:
             daemon.close()
         return 0

@@ -75,7 +75,7 @@ class PaperBroker(BrokerAdapter):
 
         # Determine realistic fill price from current chain bid/ask + adverse slippage
         quote = (
-            self._current_chain.get_quote(leg.contract.strike, leg.contract.option_type)
+            self._current_chain.get_quote_for_contract(leg.contract)
             if self._current_chain is not None
             else None
         )

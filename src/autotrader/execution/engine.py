@@ -119,7 +119,11 @@ class ExecutionEngine:
         filled_pairs: list[tuple[OrderLeg, OrderFill]],
         now: datetime,
     ) -> list[OrderFill]:
-        """Unwind partially completed entries — ALWAYS close SHORT legs before LONG/HEDGE legs."""
+        """Unwind partially completed entries — ALWAYS close SHORT legs before LONG/HEDGE legs.
+
+        Escalates from a wide protective LIMIT (+-10% / min INR 2.0) to SEBI-protected MARKET
+        (`market_protection_pct=-1`) if the limit fails to fill immediately, preventing dangling shorts.
+        """
         shorts_first = sorted(
             filled_pairs,
             key=lambda pair: 0 if pair[0].side == Side.SELL else 1,
@@ -129,11 +133,9 @@ class ExecutionEngine:
             if orig_fill.filled_quantity <= 0:
                 continue
             close_side = Side.BUY if orig_leg.side == Side.SELL else Side.SELL
-            # Use a wide protective limit / protected market to guarantee immediate unwind
-            mult = 1.05 if close_side == Side.BUY else 0.95
-            limit_px = orig_leg.contract.round_to_tick(
-                max(orig_leg.contract.tick_size, orig_fill.average_price * mult)
-            )
+            buf = max(2.0, orig_fill.average_price * 0.10)
+            raw_px = orig_fill.average_price + buf if close_side == Side.BUY else max(orig_leg.contract.tick_size, orig_fill.average_price - buf)
+            limit_px = orig_leg.contract.round_to_tick(raw_px)
             unwind_leg = OrderLeg(
                 contract=orig_leg.contract,
                 side=close_side,
@@ -146,6 +148,22 @@ class ExecutionEngine:
             )
             rb_fill = self._submit_leg(f"{intent_id}-rb", unwind_leg, now)
             rollback_fills.append(rb_fill)
+
+            # Escalate immediately to SEBI-protected MARKET if protective LIMIT did not fill completely
+            rem = orig_fill.filled_quantity - rb_fill.filled_quantity
+            if rem > 0 and self.cfg.risk.market_protection_pct != 0:
+                mkt_leg = OrderLeg(
+                    contract=orig_leg.contract,
+                    side=close_side,
+                    quantity=rem,
+                    role=orig_leg.role,
+                    product=orig_leg.product,
+                    order_type=OrderType.MARKET,
+                    limit_price=0.0,
+                    client_tag=make_client_tag("RBM"),
+                )
+                mkt_fill = self._submit_leg(f"{intent_id}-rbm", mkt_leg, now)
+                rollback_fills.append(mkt_fill)
         return rollback_fills
 
     def execute_intent(
@@ -184,6 +202,34 @@ class ExecutionEngine:
             )
 
         if intent.action == IntentAction.ENTRY:
+            # Pre-trade broker basket margin check (accounts for hedge benefit & SEBI expiry ELM)
+            if self.cfg.execution.enable_basket_margin_check and hasattr(
+                self.broker, "check_basket_margin"
+            ):
+                try:
+                    m_res = self.broker.check_basket_margin(intent.legs)  # type: ignore[attr-defined]
+                    if not m_res.get("sufficient", True):
+                        msg = (
+                            f"Insufficient basket margin: need INR {m_res.get('initial_margin_required_inr')}, "
+                            f"available INR {m_res.get('available_margin_inr')}."
+                        )
+                        self.ledger.record_risk_event(
+                            "MARGIN_INSUFFICIENT",
+                            "WARN",
+                            {"intent_id": intent.intent_id, **m_res},
+                        )
+                        return ExecutionReport(
+                            intent_id=intent.intent_id,
+                            action=IntentAction.ENTRY,
+                            success=False,
+                            errors=[msg],
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    self.ledger.record_risk_event(
+                        "MARGIN_CHECK_ERROR",
+                        "WARN",
+                        {"intent_id": intent.intent_id, "error": str(exc)},
+                    )
             return self._execute_entry(intent, ts)
         return self._execute_exit(intent, ts)
 
@@ -241,7 +287,7 @@ class ExecutionEngine:
                 )
             filled_pairs.append((leg, fill))
 
-        # All legs filled cleanly — persist OpenStructure
+        # All legs filled cleanly — persist OpenStructure (use earliest expiry for multi-expiry calendars!)
         pos_legs = [
             PositionLeg(
                 contract=leg.contract,
@@ -256,12 +302,32 @@ class ExecutionEngine:
             )
             for leg, fill in filled_pairs
         ]
+        # Place broker-side resting exchange SL-L disaster stops on short legs (VPS-crash protection!)
+        if self.cfg.execution.place_broker_disaster_sl and hasattr(
+            self.broker, "place_protective_sl"
+        ):
+            for p_leg in pos_legs:
+                if p_leg.side == Side.SELL:
+                    try:
+                        sl_oid = self.broker.place_protective_sl(  # type: ignore[attr-defined]
+                            p_leg,
+                            trigger_multiple=self.cfg.execution.disaster_sl_multiple,
+                        )
+                        p_leg.protective_sl_order_id = str(sl_oid or "")
+                    except Exception as exc:  # noqa: BLE001
+                        self.ledger.record_risk_event(
+                            "DISASTER_SL_PLACE_FAILED",
+                            "WARN",
+                            {"symbol": p_leg.contract.tradingsymbol, "error": str(exc)},
+                        )
+
         first = pos_legs[0].contract
+        earliest_expiry = min(l.contract.expiry for l in pos_legs)
         structure = OpenStructure(
             structure_id=f"str-{uuid.uuid4().hex[:10]}",
             strategy_name=intent.strategy_name,
             underlying=first.underlying,
-            expiry=first.expiry,
+            expiry=earliest_expiry,
             entry_time=ts,
             legs=pos_legs,
             max_loss_inr=intent.max_defined_loss_inr,
@@ -280,10 +346,25 @@ class ExecutionEngine:
             opened_structure=structure,
         )
 
+    def _cancel_protective_sls(self, structure: OpenStructure | None) -> None:
+        """Cancel any exchange-resting disaster SL-L orders before normal/emergency exit."""
+        if structure is None:
+            return
+        changed = False
+        for pos_leg in structure.legs:
+            if pos_leg.protective_sl_order_id:
+                self.broker.cancel_order(pos_leg.protective_sl_order_id)
+                pos_leg.protective_sl_order_id = ""
+                changed = True
+        if changed:
+            self.ledger.save_open_structure(structure)
+
     def _execute_exit(self, intent: MultiLegIntent, ts: datetime) -> ExecutionReport:
         structure = next(
             (s for s in self.open_structures if s.structure_id == intent.structure_id), None
         )
+        self._cancel_protective_sls(structure)
+
         # CRITICAL: On EXIT, close SHORT legs FIRST (BUY back shorts), then SELL protective hedges!
         ordered_legs = sorted(
             intent.legs,
@@ -392,7 +473,11 @@ class ExecutionEngine:
         reason: str = "EMERGENCY_KILL_SWITCH",
         now: datetime | None = None,
     ) -> list[ExecutionReport]:
-        """Activate kill switch and immediately flatten every open option structure (shorts first)."""
+        """Activate kill switch and immediately flatten every open option structure (shorts first).
+
+        Uses wide protective limits first, then escalates any unfilled remainder to SEBI-protected
+        MARKET (`market_protection_pct=-1`) so emergency flattens never stall on flash spikes.
+        """
         self.ledger.set_kill_switch(True, reason=reason)
         ts = now or (chain.timestamp if chain else datetime.now(timezone.utc))
         reports: list[ExecutionReport] = []
@@ -405,11 +490,12 @@ class ExecutionEngine:
                 close_side = Side.BUY if pos_leg.side == Side.SELL else Side.SELL
                 ref = pos_leg.current_price or pos_leg.entry_price
                 if chain is not None:
-                    q = chain.get_quote(pos_leg.contract.strike, pos_leg.contract.option_type)
+                    q = chain.get_quote_for_contract(pos_leg.contract)
                     if q is not None:
                         ref = q.ask if close_side == Side.BUY else q.bid
-                mult = 1.05 if close_side == Side.BUY else 0.95
-                limit_px = pos_leg.contract.round_to_tick(max(pos_leg.contract.tick_size, ref * mult))
+                buf = max(2.0, ref * 0.10)
+                raw_px = ref + buf if close_side == Side.BUY else max(pos_leg.contract.tick_size, ref - buf)
+                limit_px = pos_leg.contract.round_to_tick(raw_px)
                 legs.append(
                     OrderLeg(
                         contract=pos_leg.contract,
@@ -434,7 +520,36 @@ class ExecutionEngine:
                 timestamp=ts,
                 structure_id=structure.structure_id,
             )
-            reports.append(self.execute_intent(intent, chain=chain, now=ts))
+            rep = self.execute_intent(intent, chain=chain, now=ts)
+            # Escalate any incomplete flatten legs to SEBI-protected MARKET
+            if not rep.success and self.cfg.risk.market_protection_pct != 0:
+                mkt_legs = [
+                    OrderLeg(
+                        contract=pl.contract,
+                        side=Side.BUY if pl.side == Side.SELL else Side.SELL,
+                        quantity=pl.remaining_quantity,
+                        role=pl.role,
+                        product=pl.product,
+                        order_type=OrderType.MARKET,
+                        limit_price=0.0,
+                        client_tag=make_client_tag("FLATM"),
+                    )
+                    for pl in structure.legs
+                    if pl.remaining_quantity > 0
+                ]
+                if mkt_legs:
+                    esc_intent = MultiLegIntent(
+                        intent_id=f"flatm-{uuid.uuid4().hex[:10]}",
+                        strategy_name=structure.strategy_name,
+                        action=IntentAction.EXIT,
+                        legs=mkt_legs,
+                        max_defined_loss_inr=0.0,
+                        reason=f"{reason}_MKT_ESCALATION",
+                        timestamp=ts,
+                        structure_id=structure.structure_id,
+                    )
+                    rep = self.execute_intent(esc_intent, chain=chain, now=ts)
+            reports.append(rep)
         return reports
 
     def reconcile_positions(self) -> dict[str, tuple[int, int]]:

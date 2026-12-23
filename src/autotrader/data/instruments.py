@@ -121,6 +121,84 @@ def load_kite_instruments_csv(
     return contracts
 
 
+# Exchange quantity freeze limits (NSE/BSE F&O per single order leg, 2026)
+QUANTITY_FREEZE_LIMITS: dict[str, int] = {
+    "NIFTY": 1800,
+    "BANKNIFTY": 600,
+    "FINNIFTY": 1800,
+    "MIDCPNIFTY": 2800,
+    "SENSEX": 1000,
+}
+
+
+def quantity_freeze_limit(underlying: str) -> int:
+    """Return single-order exchange quantity freeze cap for `underlying`."""
+    return QUANTITY_FREEZE_LIMITS.get(underlying.upper(), 1800)
+
+
+def historical_lot_size(underlying: str, as_of: date) -> int:
+    """Return historically accurate NSE/BSE index lot size effective on `as_of`."""
+    sym = underlying.upper()
+    if sym == "NIFTY":
+        if as_of < date(2024, 4, 26):
+            return 50
+        if as_of < date(2024, 11, 21):
+            return 25
+        if as_of < date(2025, 12, 31):
+            return 75
+        return 65
+    if sym == "SENSEX":
+        if as_of < date(2024, 11, 22):
+            return 10
+        if as_of < date(2026, 12, 31):
+            return 20
+        return 25
+    if sym == "BANKNIFTY":
+        if as_of < date(2024, 11, 21):
+            return 15
+        if as_of < date(2025, 12, 31):
+            return 35
+        return 30
+    spec = DEFAULT_SPECS.get(sym, DEFAULT_SPECS["NIFTY"])
+    return int(spec["lot_size"])
+
+
+# Official NSE F&O market holidays (2024-2026) so SEBI T-1 pre-expiry exits never
+# get stranded across a mid-week holiday (e.g. May 1 Maharashtra Day -> May 2 expiry).
+NSE_MARKET_HOLIDAYS: frozenset[date] = frozenset(
+    {
+        # 2024
+        date(2024, 1, 22), date(2024, 1, 26), date(2024, 3, 8), date(2024, 3, 25),
+        date(2024, 3, 29), date(2024, 4, 11), date(2024, 4, 17), date(2024, 5, 1),
+        date(2024, 5, 20), date(2024, 6, 17), date(2024, 7, 17), date(2024, 8, 15),
+        date(2024, 10, 2), date(2024, 11, 1), date(2024, 11, 15), date(2024, 11, 20),
+        date(2024, 12, 25),
+        # 2025
+        date(2025, 2, 26), date(2025, 3, 14), date(2025, 3, 31), date(2025, 4, 10),
+        date(2025, 4, 14), date(2025, 4, 18), date(2025, 5, 1), date(2025, 8, 15),
+        date(2025, 8, 27), date(2025, 10, 2), date(2025, 10, 21), date(2025, 10, 22),
+        date(2025, 11, 5), date(2025, 12, 25),
+        # 2026
+        date(2026, 1, 26), date(2026, 3, 3), date(2026, 3, 26), date(2026, 3, 31),
+        date(2026, 4, 3), date(2026, 4, 14), date(2026, 5, 1), date(2026, 5, 28),
+        date(2026, 6, 26), date(2026, 9, 14), date(2026, 10, 2), date(2026, 10, 20),
+        date(2026, 11, 10), date(2026, 11, 24), date(2026, 12, 25),
+    }
+)
+
+
+def previous_nse_trading_day(
+    as_of: date,
+    holidays: frozenset[date] = NSE_MARKET_HOLIDAYS,
+) -> date:
+    """Return the last NSE trading day strictly before `as_of` (skipping weekends & holidays)."""
+    d = as_of - timedelta(days=1)
+    while d.weekday() >= 5 or d in holidays:
+        d -= timedelta(days=1)
+    return d
+
+
+
 def select_expiry_contracts(
     contracts: list[OptionContract],
     as_of: date,
@@ -133,3 +211,24 @@ def select_expiry_contracts(
         return None, []
     chosen = expiries[0]
     return chosen, [c for c in contracts if c.expiry == chosen]
+
+
+def select_multi_expiry_contracts(
+    contracts: list[OptionContract],
+    as_of: date,
+    count: int = 2,
+    min_dte_days: int = 0,
+    required_expiries: set[date] | None = None,
+) -> dict[date, list[OptionContract]]:
+    """Select the next `count` expiries plus any `required_expiries` (e.g. open positions)."""
+    cutoff = as_of + timedelta(days=max(0, min_dte_days))
+    avail = sorted({c.expiry for c in contracts if c.expiry >= cutoff})
+    chosen = set(avail[: max(1, count)])
+    if required_expiries:
+        chosen.update(e for e in required_expiries if e >= as_of)
+    by_exp: dict[date, list[OptionContract]] = {}
+    for exp in sorted(chosen):
+        exp_contracts = [c for c in contracts if c.expiry == exp]
+        if exp_contracts:
+            by_exp[exp] = exp_contracts
+    return by_exp

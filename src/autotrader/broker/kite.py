@@ -1,13 +1,16 @@
-"""Production Zerodha Kite Connect v3 REST Broker Adapter (SEBI April 2026 compliant).
+"""Production Zerodha Kite Connect v3 Broker Adapter (SEBI April 2026 compliant).
 
-Key compliance & reliability properties:
-- Uses direct Kite Connect v3 HTTPS endpoints so mandatory `market_protection` is always sent
-  correctly (avoiding PyPI SDK lag on `place_order(..., market_protection=...)`).
-- Defaults to protective LIMIT orders; enforces non-zero `market_protection` on any MARKET/SL-M order.
-- Verifies egress public IP matches `AUTOTRADER_EXPECTED_STATIC_IP` before sending order endpoints
-  (SEBI static IP whitelisting mandate effective April 1, 2026).
-- Dynamically fetches `/instruments/{exchange}` for authoritative lot sizes & expiry dates.
-- Provides daily OAuth login URL & SHA-256 request_token exchange helpers (tokens expire ~06:00 IST).
+Key compliance & reliability upgrades:
+- Direct Kite Connect v3 HTTPS endpoints with mandatory `market_protection` on MARKET/SL-M orders.
+- Static egress IP verification before sending order endpoints (SEBI April 2026 mandate).
+- Multi-expiry option chain fetching (near + next weekly + any open structure expiries) priced
+  with **Black-76 off the synthetic forward** + live `NSE:INDIA VIX` quote.
+- Pre-trade **`POST /margins/basket`** check and cash-vs-collateral 50:50 breakdown.
+- Automatic **exchange quantity-freeze slicing** (NIFTY 1800, SENSEX 1000, BANKNIFTY 600).
+- **Broker-side resting `SL-L` disaster stop** helper (`place_protective_sl`) on short legs so
+  positions remain protected on the exchange matching engine even if the VPS loses connectivity.
+- Historical daily OHLCV + India VIX warmup helper (`get_historical_daily_bars`) so positional
+  strategies never starve after daily 06:00 IST OAuth token resets.
 """
 
 from __future__ import annotations
@@ -17,25 +20,36 @@ import json
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import date, datetime
-from pathlib import Path
+from datetime import date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from autotrader.broker.base import BrokerAdapter, BrokerError
 from autotrader.config import AppConfig
-from autotrader.data.instruments import load_kite_instruments_csv, select_expiry_contracts
+from autotrader.data.instruments import (
+    load_kite_instruments_csv,
+    quantity_freeze_limit,
+    select_multi_expiry_contracts,
+)
 from autotrader.models import (
     OptionChain,
     OptionContract,
     OptionQuote,
+    OptionType,
     OrderFill,
     OrderLeg,
     OrderStatus,
     OrderType,
+    PositionLeg,
     Side,
+    UnderlyingBar,
 )
-from autotrader.pricing.black_scholes import bs_price_and_greeks, implied_volatility
+from autotrader.pricing.black_scholes import (
+    DEFAULT_RISK_FREE_RATE,
+    black76_implied_volatility,
+    black76_price_and_greeks,
+    infer_synthetic_forward,
+)
 from autotrader.pricing.costs import calculate_option_order_cost
 
 KITE_API_BASE = "https://api.kite.trade"
@@ -46,6 +60,15 @@ SPOT_SYMBOL_MAP: dict[str, str] = {
     "NIFTY": "NSE:NIFTY 50",
     "BANKNIFTY": "NSE:NIFTY BANK",
     "SENSEX": "BSE:SENSEX",
+}
+VIX_SYMBOL = "NSE:INDIA VIX"
+
+# Well-known Zerodha Kite index instrument tokens (used for historical daily warmup)
+INDEX_TOKEN_MAP: dict[str, int] = {
+    "NIFTY": 256265,
+    "BANKNIFTY": 260105,
+    "SENSEX": 265,
+    "INDIAVIX": 264969,
 }
 
 
@@ -102,6 +125,23 @@ def get_public_egress_ip(timeout: int = 8) -> str:
         raise BrokerError(f"Unable to verify public egress IP: {exc}") from exc
 
 
+def slice_quantity_for_freeze(quantity: int, lot_size: int, freeze_limit: int) -> list[int]:
+    """Split `quantity` into exchange-compliant slices <= `freeze_limit`, each a multiple of `lot_size`."""
+    if quantity <= 0:
+        return []
+    lot = max(1, int(lot_size))
+    max_slice = max(lot, (int(freeze_limit) // lot) * lot)
+    if quantity <= max_slice:
+        return [quantity]
+    slices: list[int] = []
+    remaining = quantity
+    while remaining > 0:
+        chunk = min(remaining, max_slice)
+        slices.append(chunk)
+        remaining -= chunk
+    return slices
+
+
 class KiteLiveBroker(BrokerAdapter):
     """Zerodha Kite Connect v3 live options broker adapter."""
 
@@ -112,6 +152,7 @@ class KiteLiveBroker(BrokerAdapter):
         self.timeout = timeout
         self._contracts_cache: list[OptionContract] = []
         self._ip_verified = False
+        self.last_vix: float = 0.14
 
         if not self.api_key or not self.access_token:
             raise BrokerError("KITE_API_KEY and KITE_ACCESS_TOKEN are required for KiteLiveBroker.")
@@ -146,13 +187,17 @@ class KiteLiveBroker(BrokerAdapter):
         path: str,
         params: dict[str, Any] | None = None,
         query: list[tuple[str, str]] | None = None,
+        json_body: Any | None = None,
     ) -> Any:
         url = f"{KITE_API_BASE}{path}"
         if query:
             url = f"{url}?{urllib.parse.urlencode(query)}"
         headers = self._headers()
         data: bytes | None = None
-        if params is not None:
+        if json_body is not None:
+            data = json.dumps(json_body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        elif params is not None:
             data = urllib.parse.urlencode(params).encode("utf-8")
             headers["Content-Type"] = "application/x-www-form-urlencoded"
 
@@ -209,21 +254,24 @@ class KiteLiveBroker(BrokerAdapter):
                 return self._contracts_cache
         return self.refresh_instruments()
 
-    def place_order(self, leg: OrderLeg, market_protection_pct: int = -1) -> OrderFill:
-        if self.cfg.kite.expected_static_ip and not self._ip_verified:
-            self.verify_static_ip()
-
+    def _place_single_order(
+        self,
+        leg: OrderLeg,
+        quantity: int,
+        client_tag: str,
+        market_protection_pct: int,
+    ) -> OrderFill:
         params: dict[str, Any] = {
             "exchange": leg.contract.exchange,
             "tradingsymbol": leg.contract.tradingsymbol,
             "transaction_type": leg.side.value,
-            "quantity": leg.quantity,
+            "quantity": quantity,
             "product": leg.product.value,
             "order_type": leg.order_type.value,
             "validity": "DAY",
         }
-        if leg.client_tag:
-            params["tag"] = leg.client_tag[:20]
+        if client_tag:
+            params["tag"] = client_tag[:20]
         if leg.order_type in (OrderType.LIMIT, OrderType.SL):
             params["price"] = leg.limit_price
         if leg.order_type == OrderType.SL and leg.trigger_price > 0:
@@ -236,6 +284,82 @@ class KiteLiveBroker(BrokerAdapter):
         data = self._request("POST", "/orders/regular", params=params)
         order_id = str(data["order_id"])
         return self.get_order_status(order_id)
+
+    def place_order(self, leg: OrderLeg, market_protection_pct: int = -1) -> OrderFill:
+        """Place order with static-IP guard, SEBI market protection, and freeze-qty auto-slicing."""
+        if self.cfg.kite.expected_static_ip and not self._ip_verified:
+            self.verify_static_ip()
+
+        freeze = quantity_freeze_limit(leg.contract.underlying)
+        slices = slice_quantity_for_freeze(leg.quantity, leg.contract.lot_size, freeze)
+        if len(slices) <= 1:
+            return self._place_single_order(leg, leg.quantity, leg.client_tag, market_protection_pct)
+
+        fills: list[OrderFill] = []
+        for idx, chunk_qty in enumerate(slices):
+            tag = f"{leg.client_tag[:17]}S{idx}" if leg.client_tag else ""
+            fills.append(self._place_single_order(leg, chunk_qty, tag, market_protection_pct))
+
+        total_filled = sum(f.filled_quantity for f in fills)
+        weighted_px = (
+            sum(f.average_price * f.filled_quantity for f in fills) / total_filled
+            if total_filled > 0
+            else 0.0
+        )
+        total_charges = round(sum(f.charges_inr for f in fills), 2)
+        all_complete = all(f.status == OrderStatus.COMPLETE for f in fills)
+        any_rejected = any(f.status == OrderStatus.REJECTED for f in fills)
+        agg_status = (
+            OrderStatus.COMPLETE
+            if all_complete
+            else (OrderStatus.REJECTED if any_rejected and total_filled == 0 else OrderStatus.PARTIAL)
+        )
+        return OrderFill(
+            order_id=fills[-1].order_id,
+            client_tag=leg.client_tag,
+            tradingsymbol=leg.contract.tradingsymbol,
+            exchange=leg.contract.exchange,
+            side=leg.side,
+            quantity=leg.quantity,
+            filled_quantity=total_filled,
+            average_price=round(weighted_px, 4),
+            status=agg_status,
+            charges_inr=total_charges,
+            timestamp=datetime.now(IST),
+            message=f"Sliced across {len(fills)} freeze-compliant orders",
+        )
+
+    def place_protective_sl(
+        self,
+        pos_leg: PositionLeg,
+        trigger_multiple: float = 2.5,
+        limit_slip_pct: float = 5.0,
+    ) -> str:
+        """Place a broker-side resting exchange `SL-L` disaster buyback order for a short leg.
+
+        Protects the account at the exchange matching engine even if the VPS loses connectivity.
+        """
+        if pos_leg.side != Side.SELL or pos_leg.remaining_quantity <= 0:
+            return ""
+        if self.cfg.kite.expected_static_ip and not self._ip_verified:
+            self.verify_static_ip()
+
+        trig = pos_leg.contract.round_to_tick(max(pos_leg.entry_price * trigger_multiple, pos_leg.entry_price + 15.0))
+        lim = pos_leg.contract.round_to_tick(trig * (1.0 + limit_slip_pct / 100.0))
+        params: dict[str, Any] = {
+            "exchange": pos_leg.contract.exchange,
+            "tradingsymbol": pos_leg.contract.tradingsymbol,
+            "transaction_type": Side.BUY.value,
+            "quantity": pos_leg.remaining_quantity,
+            "product": pos_leg.product.value,
+            "order_type": OrderType.SL.value,
+            "trigger_price": trig,
+            "price": lim,
+            "validity": "DAY",
+            "tag": f"DSL{pos_leg.order_id[-8:]}",
+        }
+        data = self._request("POST", "/orders/regular", params=params)
+        return str(data["order_id"])
 
     def get_order_status(self, order_id: str) -> OrderFill:
         history = self._request("GET", f"/orders/{urllib.parse.quote(order_id)}")
@@ -299,65 +423,225 @@ class KiteLiveBroker(BrokerAdapter):
         avail = data.get("available", {})
         return float(avail.get("live_balance", avail.get("cash", 0.0)))
 
-    def get_option_chain(self) -> OptionChain:
-        """Fetch live spot + nearby option quotes from Kite `/quote` and compute Greeks."""
+    def get_margin_breakdown(self) -> dict[str, float]:
+        """Return cash vs pledged collateral margin breakdown (for SEBI 50:50 overnight check)."""
+        data = self._request("GET", "/user/margins/equity")
+        avail = data.get("available", {})
+        utilised = data.get("utilised", {})
+        cash = float(avail.get("cash", 0.0) or 0.0)
+        collateral = float(avail.get("collateral", 0.0) or 0.0)
+        live_bal = float(avail.get("live_balance", cash) or 0.0)
+        used = float(utilised.get("debits", 0.0) or 0.0)
+        return {
+            "cash_inr": round(cash, 2),
+            "collateral_inr": round(collateral, 2),
+            "live_balance_inr": round(live_bal, 2),
+            "utilised_inr": round(used, 2),
+            "total_available_inr": round(live_bal + collateral, 2),
+        }
+
+    def check_basket_margin(self, legs: list[OrderLeg]) -> dict[str, Any]:
+        """Query Kite `POST /margins/basket` for exact combined SPAN + Exposure + expiry ELM."""
+        body = [
+            {
+                "exchange": leg.contract.exchange,
+                "tradingsymbol": leg.contract.tradingsymbol,
+                "transaction_type": leg.side.value,
+                "variety": "regular",
+                "product": leg.product.value,
+                "order_type": leg.order_type.value,
+                "quantity": leg.quantity,
+                "price": leg.limit_price,
+            }
+            for leg in legs
+        ]
+        res = self._request(
+            "POST",
+            "/margins/basket",
+            query=[("consider_positions", "true")],
+            json_body=body,
+        )
+        initial_req = float((res.get("initial") or {}).get("total", 0.0) or 0.0)
+        final_req = float((res.get("final") or {}).get("total", 0.0) or 0.0)
+        margin_info = self.get_margin_breakdown()
+        avail = margin_info["total_available_inr"]
+        return {
+            "sufficient": avail >= initial_req,
+            "initial_margin_required_inr": round(initial_req, 2),
+            "final_margin_required_inr": round(final_req, 2),
+            "available_margin_inr": avail,
+            "cash_inr": margin_info["cash_inr"],
+            "collateral_inr": margin_info["collateral_inr"],
+        }
+
+    def get_historical_daily_bars(self, days: int = 60) -> list[UnderlyingBar]:
+        """Fetch recent daily OHLCV + India VIX candles from Kite for daemon startup warmup."""
+        sym = self.cfg.market.underlying.upper()
+        spot_token = INDEX_TOKEN_MAP.get(sym, 256265)
+        vix_token = INDEX_TOKEN_MAP["INDIAVIX"]
+        to_dt = date.today()
+        from_dt = to_dt - timedelta(days=max(90, days * 2))
+
+        spot_data = self._request(
+            "GET",
+            f"/instruments/historical/{spot_token}/day",
+            query=[("from", from_dt.isoformat()), ("to", to_dt.isoformat())],
+        )
+        vix_by_day: dict[date, float] = {}
+        try:
+            vix_data = self._request(
+                "GET",
+                f"/instruments/historical/{vix_token}/day",
+                query=[("from", from_dt.isoformat()), ("to", to_dt.isoformat())],
+            )
+            for row in vix_data.get("candles", []):
+                dt_v = datetime.fromisoformat(str(row[0]))
+                vix_by_day[dt_v.date()] = float(row[4]) / 100.0
+        except BrokerError:
+            pass
+
+        bars: list[UnderlyingBar] = []
+        last_vix = 0.14
+        for row in spot_data.get("candles", []):
+            dt = datetime.fromisoformat(str(row[0]))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=IST)
+            vix_val = vix_by_day.get(dt.date(), last_vix)
+            last_vix = vix_val
+            bars.append(
+                UnderlyingBar(
+                    timestamp=dt,
+                    open=float(row[1]),
+                    high=float(row[2]),
+                    low=float(row[3]),
+                    close=float(row[4]),
+                    volume=float(row[5] if len(row) > 5 else 100_000.0),
+                    vwap=float(row[4]),
+                    iv=round(vix_val, 4),
+                )
+            )
+        return bars[-days:]
+
+    def get_option_chain(
+        self,
+        required_expiries: set[date] | None = None,
+        num_expiries: int = 2,
+    ) -> OptionChain:
+        """Fetch live spot + India VIX + multi-expiry option quotes priced via Black-76 forward."""
         contracts = self._ensure_contracts()
         now = datetime.now(IST)
-        expiry, exp_contracts = select_expiry_contracts(contracts, now.date(), min_dte_days=0)
-        if expiry is None or not exp_contracts:
+        by_exp = select_multi_expiry_contracts(
+            contracts,
+            now.date(),
+            count=max(1, num_expiries),
+            min_dte_days=0,
+            required_expiries=required_expiries,
+        )
+        if not by_exp:
             raise BrokerError(f"No active option expiry found for {self.cfg.market.underlying}.")
 
         spot_sym = SPOT_SYMBOL_MAP.get(self.cfg.market.underlying.upper(), "NSE:NIFTY 50")
-        spot_data = self._request("GET", "/quote/ltp", query=[("i", spot_sym)])
-        spot_price = float(spot_data[spot_sym]["last_price"])
+        ltp_data = self._request("GET", "/quote/ltp", query=[("i", spot_sym), ("i", VIX_SYMBOL)])
+        spot_price = float(ltp_data[spot_sym]["last_price"])
+        if VIX_SYMBOL in ltp_data and float(ltp_data[VIX_SYMBOL].get("last_price", 0.0) or 0.0) > 0:
+            self.last_vix = round(float(ltp_data[VIX_SYMBOL]["last_price"]) / 100.0, 4)
 
-        # Filter to strikes within +/- 15 steps of ATM to keep quote payload lean
         step = self.cfg.market.strike_step
         max_dist = step * 15
-        nearby = [c for c in exp_contracts if abs(c.strike - spot_price) <= max_dist]
-        query = [("i", f"{c.exchange}:{c.tradingsymbol}") for c in nearby]
-        raw_quotes = self._request("GET", "/quote", query=query) if query else {}
+        nearby_by_exp: dict[date, list[OptionContract]] = {}
+        all_query: list[tuple[str, str]] = []
+        for exp, exp_contracts in by_exp.items():
+            near = [c for c in exp_contracts if abs(c.strike - spot_price) <= max_dist]
+            nearby_by_exp[exp] = near
+            for c in near:
+                all_query.append(("i", f"{c.exchange}:{c.tradingsymbol}"))
 
-        expiry_dt = datetime(expiry.year, expiry.month, expiry.day, 15, 30, tzinfo=IST)
-        t_years = max(1.0 / (365.0 * 24.0 * 60.0), (expiry_dt - now).total_seconds() / (365.0 * 86400.0))
+        # Kite `/quote` accepts up to 500 instruments per call; chunk cleanly if needed
+        raw_quotes: dict[str, Any] = {}
+        for i in range(0, len(all_query), 400):
+            batch = all_query[i : i + 400]
+            raw_quotes.update(self._request("GET", "/quote", query=batch) or {})
 
-        quotes: dict[tuple[float, Any], OptionQuote] = {}
-        for c in nearby:
-            key = f"{c.exchange}:{c.tradingsymbol}"
-            q = raw_quotes.get(key)
-            if not q:
-                continue
-            ltp = float(q.get("last_price", 0.0) or 0.0)
-            depth = q.get("depth", {})
-            buys = depth.get("buy") or []
-            sells = depth.get("sell") or []
-            bid = float(buys[0].get("price", 0.0)) if buys else ltp
-            ask = float(sells[0].get("price", 0.0)) if sells else ltp
-            mid = (bid + ask) / 2.0 if (bid > 0 and ask > 0) else ltp
-            iv = implied_volatility(mid, spot_price, c.strike, t_years, c.option_type) if mid > 0 else 0.15
-            bs = bs_price_and_greeks(spot_price, c.strike, t_years, max(iv, 0.05), c.option_type)
-            quotes[(c.strike, c.option_type)] = OptionQuote(
-                contract=c,
-                ltp=ltp,
-                bid=bid,
-                ask=ask,
-                iv=round(iv, 4),
-                delta=round(bs.delta, 4),
-                gamma=round(bs.gamma, 6),
-                theta=round(bs.theta_per_day, 4),
-                vega=round(bs.vega_per_pct, 4),
-                oi=int(q.get("oi", 0) or 0),
-                volume=int(q.get("volume", 0) or 0),
-                timestamp=now,
+        built_chains: dict[date, OptionChain] = {}
+        for exp, near_contracts in sorted(nearby_by_exp.items()):
+            expiry_dt = datetime(exp.year, exp.month, exp.day, 15, 30, tzinfo=IST)
+            t_years = max(
+                1.0 / (365.0 * 24.0 * 60.0),
+                (expiry_dt - now).total_seconds() / (365.0 * 86400.0),
             )
+            parity_map: dict[tuple[float, OptionType], float] = {}
+            parsed_raw: list[tuple[OptionContract, float, float, float, float, float, int, int]] = []
+            for c in near_contracts:
+                q = raw_quotes.get(f"{c.exchange}:{c.tradingsymbol}")
+                if not q:
+                    continue
+                ltp = float(q.get("last_price", 0.0) or 0.0)
+                depth = q.get("depth", {})
+                buys = depth.get("buy") or []
+                sells = depth.get("sell") or []
+                bid = float(buys[0].get("price", 0.0)) if buys else ltp
+                ask = float(sells[0].get("price", 0.0)) if sells else ltp
+                mid = (bid + ask) / 2.0 if (bid > 0 and ask > 0) else ltp
+                ohlc = q.get("ohlc") or {}
+                hi = float(ohlc.get("high", ltp) or ltp)
+                lo = float(ohlc.get("low", ltp) or ltp)
+                oi = int(q.get("oi", 0) or 0)
+                vol = int(q.get("volume", 0) or 0)
+                if mid > 0.5:
+                    parity_map[(c.strike, c.option_type)] = mid
+                parsed_raw.append((c, ltp, bid, ask, hi, lo, oi, vol))
 
-        return OptionChain(
-            underlying=self.cfg.market.underlying.upper(),
-            spot_price=spot_price,
-            expiry=expiry,
-            timestamp=now,
-            quotes=quotes,
-        )
+            forward = infer_synthetic_forward(
+                parity_map,
+                spot_fallback=spot_price,
+                time_to_expiry_years=t_years,
+                risk_free_rate=DEFAULT_RISK_FREE_RATE,
+            )
+            quotes: dict[tuple[float, OptionType], OptionQuote] = {}
+            for c, ltp, bid, ask, hi, lo, oi, vol in parsed_raw:
+                mid = (bid + ask) / 2.0 if (bid > 0 and ask > 0) else ltp
+                iv = (
+                    black76_implied_volatility(
+                        mid, forward, c.strike, t_years, c.option_type, DEFAULT_RISK_FREE_RATE
+                    )
+                    if mid > 0
+                    else 0.15
+                )
+                b76 = black76_price_and_greeks(
+                    forward, c.strike, t_years, max(iv, 0.04), c.option_type, DEFAULT_RISK_FREE_RATE
+                )
+                quotes[(c.strike, c.option_type)] = OptionQuote(
+                    contract=c,
+                    ltp=ltp,
+                    bid=bid,
+                    ask=ask,
+                    iv=round(iv, 4),
+                    delta=round(b76.delta, 4),
+                    gamma=round(b76.gamma, 6),
+                    theta=round(b76.theta_per_day, 4),
+                    vega=round(b76.vega_per_pct, 4),
+                    oi=oi,
+                    volume=vol,
+                    timestamp=now,
+                    high=hi,
+                    low=lo,
+                )
+            if quotes:
+                built_chains[exp] = OptionChain(
+                    underlying=self.cfg.market.underlying.upper(),
+                    spot_price=spot_price,
+                    expiry=exp,
+                    timestamp=now,
+                    quotes=quotes,
+                    forward_price=forward,
+                )
+
+        if not built_chains:
+            raise BrokerError("Kite `/quote` returned zero option quotes.")
+        exps_sorted = sorted(built_chains)
+        primary = built_chains[exps_sorted[0]]
+        primary.secondary_chains = {e: built_chains[e] for e in exps_sorted[1:]}
+        return primary
 
     def health_check(self) -> dict[str, Any]:
         profile = self._request("GET", "/user/profile")
@@ -367,4 +651,5 @@ class KiteLiveBroker(BrokerAdapter):
             "user_id": profile.get("user_id"),
             "user_name": profile.get("user_name"),
             "static_ip_verified": self._ip_verified,
+            "last_vix": self.last_vix,
         }

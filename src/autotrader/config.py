@@ -79,6 +79,12 @@ class ExecutionConfig:
     leg_fill_timeout_seconds: int = 10
     max_limit_retries: int = 2
     paper_slippage_bps: float = 15.0
+    place_broker_disaster_sl: bool = True
+    disaster_sl_multiple: float = 2.5
+    enable_basket_margin_check: bool = True
+    enable_websocket: bool = True
+    record_live_quotes: bool = True
+    recorder_dir: str = "data/recorded"
 
 
 @dataclass
@@ -255,6 +261,12 @@ def load_config(
         leg_fill_timeout_seconds=int(exec_raw.get("leg_fill_timeout_seconds", 10)),
         max_limit_retries=int(exec_raw.get("max_limit_retries", 2)),
         paper_slippage_bps=float(exec_raw.get("paper_slippage_bps", 15.0)),
+        place_broker_disaster_sl=bool(exec_raw.get("place_broker_disaster_sl", True)),
+        disaster_sl_multiple=float(exec_raw.get("disaster_sl_multiple", 2.5)),
+        enable_basket_margin_check=bool(exec_raw.get("enable_basket_margin_check", True)),
+        enable_websocket=bool(exec_raw.get("enable_websocket", True)),
+        record_live_quotes=bool(exec_raw.get("record_live_quotes", True)),
+        recorder_dir=str(exec_raw.get("recorder_dir", "data/recorded")),
     )
 
     kite = KiteCredentials(

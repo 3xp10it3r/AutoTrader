@@ -176,7 +176,7 @@ class RiskManager:
                 violations.append(f"LIMIT leg {leg.contract.tradingsymbol} missing positive limit_price.")
 
             if chain is not None:
-                quote = chain.get_quote(leg.contract.strike, leg.contract.option_type)
+                quote = chain.get_quote_for_contract(leg.contract)
                 if quote is None:
                     violations.append(f"No live quote found for {leg.contract.tradingsymbol}.")
                 else:

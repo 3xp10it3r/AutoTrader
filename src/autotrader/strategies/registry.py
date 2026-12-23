@@ -7,9 +7,11 @@ from typing import Any
 from autotrader.config import AppConfig
 from autotrader.models import ProductType
 from autotrader.strategies.base import BaseOptionsStrategy
+from autotrader.strategies.calendar_diagonal import CalendarDiagonalStrategy
 from autotrader.strategies.iron_condor import IronCondorStrategy
 from autotrader.strategies.monthly_vrp_condor import MonthlyVRPCondorStrategy
 from autotrader.strategies.orb_debit_spread import ORBDebitSpreadStrategy
+from autotrader.strategies.regime_portfolio import RegimeVRPPortfolioStrategy
 from autotrader.strategies.swing_trend_debit import SwingTrendDebitStrategy
 from autotrader.strategies.trend_pullback_debit import TrendPullbackDebitStrategy
 from autotrader.strategies.vix_crush_put_spread import VIXCrushPutSpreadStrategy
@@ -27,6 +29,8 @@ STRATEGY_CLASSES: dict[str, type[BaseOptionsStrategy]] = {
     SwingTrendDebitStrategy.name: SwingTrendDebitStrategy,
     VIXCrushPutSpreadStrategy.name: VIXCrushPutSpreadStrategy,
     TrendPullbackDebitStrategy.name: TrendPullbackDebitStrategy,
+    CalendarDiagonalStrategy.name: CalendarDiagonalStrategy,
+    RegimeVRPPortfolioStrategy.name: RegimeVRPPortfolioStrategy,
 }
 
 

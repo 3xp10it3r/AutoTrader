@@ -96,16 +96,40 @@ exit_before_weekend = true
 pre_expiry_only = true
 
 [strategy.weekly_vrp_spread]
-# Validated C5 configuration on 2024-2026 real NSE option chains
+# Upgraded v2: Black-76 True Weekly VRP, Yang-Zhang OHLC RV, round strikes, Tue-expiry support
 short_delta = 0.22
 wing_width_points = 250
-min_vrp = 0.01
+min_vrp = 0.015
 min_vix = 0.10
 max_vix = 0.24
+max_vix_spike_ratio = 1.15
 target_profit_pct = 0.80
 stop_loss_multiple = 1.0
 allow_bear_calls = true
+# Keep pre-expiry 0.7-2.2 DTE short-gamma slot off by default (triples intrabar SL hits: 15 vs 5)
+allow_pre_expiry_slot = false
+prefer_round_strikes = true
+round_step = 100
+trailing_activate_pct = 0.55
+trailing_lock_ratio = 0.50
 exit_before_weekend = true
+
+[strategy.calendar_diagonal]
+# SEBI-compliant long-vega calendar spread (mandatory T-1 exit before near-leg expiry)
+option_type = "PE"
+min_backwardation = 0.008
+max_vix = 0.25
+min_near_dte = 1.5
+max_near_dte = 7.5
+target_profit_pct = 0.28
+stop_loss_pct = 0.30
+max_spot_drift_pct = 0.018
+round_step = 100
+
+[strategy.regime_vrp_portfolio]
+# Adaptive 3-regime router (VRP Credit Spread / Long-Vega Calendar / Cash Preservation)
+min_short_vol_vrp = 0.015
+calendar_min_backwardation = 0.012
 
 [strategy.monthly_vrp_condor]
 short_delta = 0.16
@@ -158,3 +182,13 @@ leg_fill_timeout_seconds = 10
 max_limit_retries = 2
 # Slippage in bps used for paper fills & backtesting
 paper_slippage_bps = 15.0
+# Place exchange-resting SL-L disaster buyback orders on short legs in LIVE mode
+place_broker_disaster_sl = true
+disaster_sl_multiple = 2.5
+# Pre-trade Kite POST /margins/basket verification (LIVE mode)
+enable_basket_margin_check = true
+# Enable KiteTicker WebSocket streaming with seamless REST fallback
+enable_websocket = true
+# Record live multi-expiry option chain quotes (bid/ask, OI, Greeks) to CSV
+record_live_quotes = true
+recorder_dir = "data/recorded"

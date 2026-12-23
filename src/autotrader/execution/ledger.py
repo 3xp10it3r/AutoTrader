@@ -198,6 +198,7 @@ class TradeLedger:
                 "closed_quantity": leg.closed_quantity,
                 "exit_price": leg.exit_price,
                 "exit_charges_inr": leg.exit_charges_inr,
+                "protective_sl_order_id": leg.protective_sl_order_id,
             }
             for leg in structure.legs
         ]
@@ -258,6 +259,7 @@ class TradeLedger:
                     closed_quantity=int(item.get("closed_quantity", 0)),
                     exit_price=float(item.get("exit_price", 0.0)),
                     exit_charges_inr=float(item.get("exit_charges_inr", 0.0)),
+                    protective_sl_order_id=str(item.get("protective_sl_order_id", "")),
                 )
                 for item in legs_raw
             ]

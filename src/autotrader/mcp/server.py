@@ -43,7 +43,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "properties": {
                 "strategy_name": {
                     "type": "string",
-                    "description": "Strategy name: iron_condor, orb_debit_spread, or vwap_credit_spread.",
+                    "description": "Strategy name: weekly_vrp_spread, regime_vrp_portfolio, calendar_diagonal, weekly_vrp_condor, iron_condor, etc.",
                 },
                 "num_days": {
                     "type": "integer",

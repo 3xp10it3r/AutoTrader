@@ -77,6 +77,30 @@ class VIXCrushPutSpreadStrategy(BaseOptionsStrategy):
     def reset_session(self) -> None:
         pass
 
+    def warmup(self, daily_bars: list[UnderlyingBar]) -> None:
+        for b in daily_bars:
+            d = b.timestamp.date()
+            if b.iv > 0:
+                self._vix_filter.update(d, b.iv)
+            self._daily_closes.append(b.close)
+            self._last_day = d
+        if len(self._daily_closes) > 120:
+            self._daily_closes = self._daily_closes[-120:]
+        self._last_bar_close = None
+
+    def on_entry_filled(self, structure: OpenStructure) -> None:
+        self._traded_expiries.add(structure.expiry)
+
+    def export_state(self) -> dict[str, Any]:
+        return {"traded_expiries": [e.isoformat() for e in sorted(self._traded_expiries)][-20:]}
+
+    def restore_state(self, state: dict[str, Any]) -> None:
+        for raw in state.get("traded_expiries", []):
+            try:
+                self._traded_expiries.add(date.fromisoformat(str(raw)))
+            except ValueError:
+                continue
+
     def _update_daily_history(self, bar: UnderlyingBar) -> None:
         bar_day = bar.timestamp.date()
         self._vix_filter.update(bar_day, bar.iv)
@@ -163,7 +187,9 @@ class VIXCrushPutSpreadStrategy(BaseOptionsStrategy):
         if not (oversold and macro_ok and stabilizing):
             return intents
 
-        short_q = chain.find_by_delta(OptionType.PE, self.short_delta, min_ltp=12.0)
+        short_q = chain.find_by_delta(
+            OptionType.PE, self.short_delta, min_ltp=12.0, prefer_round_strikes=True
+        )
         if short_q is None:
             return intents
         long_strike = chain.nearest_strike(short_q.contract.strike - self.wing_width_points)
@@ -208,7 +234,6 @@ class VIXCrushPutSpreadStrategy(BaseOptionsStrategy):
             ),
         ]
 
-        self._traded_expiries.add(chain.expiry)
         intents.append(
             MultiLegIntent(
                 intent_id=f"vcps-{uuid.uuid4().hex[:10]}",

@@ -77,6 +77,19 @@ class BaseOptionsStrategy(ABC):
     def reset_session(self) -> None:
         """Reset intraday state at the start of each trading session."""
 
+    def warmup(self, daily_bars: list[UnderlyingBar]) -> None:
+        """Pre-load prior daily OHLCV/VIX bars before live execution starts (prevents cold-start starvation)."""
+
+    def on_entry_filled(self, structure: OpenStructure) -> None:
+        """Called by ExecutionEngine/runner ONLY after an ENTRY intent is confirmed filled."""
+
+    def export_state(self) -> dict[str, Any]:
+        """Serialize cross-session strategy state for SQLite persistence across daily Kite restarts."""
+        return {}
+
+    def restore_state(self, state: dict[str, Any]) -> None:
+        """Restore persisted strategy state on daemon startup."""
+
     def in_entry_window(self, ts: datetime) -> bool:
         t = ts.time().replace(second=0, microsecond=0)
         return self.entry_start <= t <= self.entry_cutoff
@@ -91,14 +104,14 @@ class BaseOptionsStrategy(ABC):
         chain: OptionChain,
         reason: str,
     ) -> MultiLegIntent:
-        """Construct an EXIT intent closing every leg of `structure` with protective limits."""
+        """Construct an EXIT intent closing every leg of `structure` with expiry-aware protective limits."""
         legs: list[OrderLeg] = []
         for pos_leg in structure.legs:
             rem = pos_leg.remaining_quantity
             if rem <= 0:
                 continue
             close_side = Side.BUY if pos_leg.side == Side.SELL else Side.SELL
-            quote = chain.get_quote(pos_leg.contract.strike, pos_leg.contract.option_type)
+            quote = chain.get_quote_for_contract(pos_leg.contract)
             if quote is not None:
                 limit_px = protective_limit_price(quote, close_side, self.limit_buffer_pct)
             else:

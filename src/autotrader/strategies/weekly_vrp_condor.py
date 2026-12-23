@@ -73,38 +73,75 @@ class WeeklyVRPCondorStrategy(BaseOptionsStrategy):
             max_vix=self.max_vix,
             max_vix_spike_ratio=float(self.params.get("max_vix_spike_ratio", 1.15)),
         )
-        self._daily_closes: list[float] = []
+        self.prefer_round_strikes = bool(self.params.get("prefer_round_strikes", True))
+        self.round_step = float(self.params.get("round_step", 100.0))
+        self.leg_sl_pct = float(self.params.get("leg_sl_pct", 0.0))  # Optional leg-wise SL (e.g. 0.50 = +50%)
+        self._daily_ohlc: list[Any] = []
         self._last_day: date | None = None
-        self._last_bar_close: float | None = None
+        self._cur_day_ohlc: list[float] | None = None
         self._traded_slots: set[tuple[date, str]] = set()
 
     def reset_session(self) -> None:
         pass
 
+    def warmup(self, daily_bars: list[UnderlyingBar]) -> None:
+        from autotrader.pricing.volatility import DailyOHLC
+
+        for b in daily_bars:
+            d = b.timestamp.date()
+            if b.iv > 0:
+                self._vix_filter.update(d, b.iv)
+            self._daily_ohlc.append(DailyOHLC(open=b.open, high=b.high, low=b.low, close=b.close))
+            self._last_day = d
+        if len(self._daily_ohlc) > 120:
+            self._daily_ohlc = self._daily_ohlc[-120:]
+        self._cur_day_ohlc = None
+
+    def on_entry_filled(self, structure: OpenStructure) -> None:
+        slot = str(structure.metadata.get("slot", "MAIN"))
+        self._traded_slots.add((structure.expiry, slot))
+
+    def export_state(self) -> dict[str, Any]:
+        return {
+            "traded_slots": [[e.isoformat(), s] for e, s in sorted(self._traded_slots)][-30:],
+        }
+
+    def restore_state(self, state: dict[str, Any]) -> None:
+        for item in state.get("traded_slots", []):
+            if isinstance(item, list) and len(item) == 2:
+                try:
+                    self._traded_slots.add((date.fromisoformat(str(item[0])), str(item[1])))
+                except ValueError:
+                    continue
+
     def _update_daily_history(self, bar: UnderlyingBar) -> None:
+        from autotrader.pricing.volatility import DailyOHLC
+
         bar_day = bar.timestamp.date()
         self._vix_filter.update(bar_day, bar.iv)
-        if self._last_day is not None and bar_day != self._last_day and self._last_bar_close is not None:
-            self._daily_closes.append(self._last_bar_close)
-            if len(self._daily_closes) > 120:
-                self._daily_closes = self._daily_closes[-120:]
+        if self._last_day is not None and bar_day != self._last_day and self._cur_day_ohlc is not None:
+            o, h, l_px, c = self._cur_day_ohlc
+            self._daily_ohlc.append(DailyOHLC(open=o, high=h, low=l_px, close=c))
+            if len(self._daily_ohlc) > 120:
+                self._daily_ohlc = self._daily_ohlc[-120:]
+            self._cur_day_ohlc = [bar.open, bar.high, bar.low, bar.close]
+        elif self._cur_day_ohlc is None:
+            self._cur_day_ohlc = [bar.open, bar.high, bar.low, bar.close]
+        else:
+            self._cur_day_ohlc[1] = max(self._cur_day_ohlc[1], bar.high)
+            self._cur_day_ohlc[2] = min(self._cur_day_ohlc[2], bar.low)
+            self._cur_day_ohlc[3] = bar.close
         self._last_day = bar_day
-        self._last_bar_close = bar.close
 
     def _realized_vol(self) -> float | None:
-        n = self.rv_lookback_days
-        if len(self._daily_closes) < n + 1:
-            return None
-        window = self._daily_closes[-(n + 1):]
-        log_rets = [math.log(window[i] / window[i - 1]) for i in range(1, len(window)) if window[i - 1] > 0]
-        if len(log_rets) < 2:
-            return None
-        return statistics.pstdev(log_rets) * math.sqrt(252.0)
+        from autotrader.pricing.volatility import yang_zhang_rv
+
+        return yang_zhang_rv(self._daily_ohlc, lookback=self.rv_lookback_days)
 
     def _sma(self, period: int) -> float | None:
-        if len(self._daily_closes) < period:
+        if len(self._daily_ohlc) < period:
             return None
-        return sum(self._daily_closes[-period:]) / period
+        return sum(b.close for b in self._daily_ohlc[-period:]) / period
 
     def evaluate(
         self,
@@ -134,6 +171,19 @@ class WeeklyVRPCondorStrategy(BaseOptionsStrategy):
                 intents.append(
                     self.build_exit_intent(structure, chain, f"STOP_LOSS_HIT (MTM={mtm:.1f})")
                 )
+            elif self.leg_sl_pct > 0:
+                # Active leg-wise SL: if either short leg spikes by >= leg_sl_pct, flatten & protect
+                for leg in structure.legs:
+                    if leg.side == Side.SELL and leg.remaining_quantity > 0:
+                        if leg.current_price >= leg.entry_price * (1.0 + self.leg_sl_pct):
+                            intents.append(
+                                self.build_exit_intent(
+                                    structure,
+                                    chain,
+                                    f"LEG_SL_HIT ({leg.contract.tradingsymbol} {leg.entry_price:.1f}->{leg.current_price:.1f})",
+                                )
+                            )
+                            break
 
         if my_open:
             return intents
@@ -147,12 +197,13 @@ class WeeklyVRPCondorStrategy(BaseOptionsStrategy):
         if self.pre_expiry_only:
             if not (0.7 <= dte <= 1.6):
                 return intents
-            slot_key = (chain.expiry, "PRE_EXP")
+            slot_label = "PRE_EXP"
         else:
             is_pre_exp = 0.7 <= dte <= 1.6
             if not (is_pre_exp or (self.min_dte_days <= dte <= self.max_dte_days)):
                 return intents
-            slot_key = (chain.expiry, "PRE_EXP" if is_pre_exp else "MAIN")
+            slot_label = "PRE_EXP" if is_pre_exp else "MAIN"
+        slot_key = (chain.expiry, slot_label)
 
         if slot_key in self._traded_slots:
             return intents
@@ -164,14 +215,28 @@ class WeeklyVRPCondorStrategy(BaseOptionsStrategy):
         if rv is None or sma is None:
             return intents
 
-        vrp = bar.iv - rv
+        weekly_iv = chain.atm_iv()
+        iv_for_vrp = weekly_iv if weekly_iv > 0.03 else bar.iv
+        vrp = iv_for_vrp - rv
         if vrp < self.min_vrp:
             return intents
         if abs(bar.close - sma) / sma > self.max_trend_dist_pct:
             return intents
 
-        short_ce = chain.find_by_delta(OptionType.CE, self.short_delta, min_ltp=10.0)
-        short_pe = chain.find_by_delta(OptionType.PE, self.short_delta, min_ltp=10.0)
+        short_ce = chain.find_by_delta(
+            OptionType.CE,
+            self.short_delta,
+            min_ltp=10.0,
+            prefer_round_strikes=self.prefer_round_strikes,
+            round_step=self.round_step,
+        )
+        short_pe = chain.find_by_delta(
+            OptionType.PE,
+            self.short_delta,
+            min_ltp=10.0,
+            prefer_round_strikes=self.prefer_round_strikes,
+            round_step=self.round_step,
+        )
         if short_ce is None or short_pe is None or short_ce.contract.strike <= short_pe.contract.strike:
             return intents
 
@@ -241,7 +306,6 @@ class WeeklyVRPCondorStrategy(BaseOptionsStrategy):
             ),
         ]
 
-        self._traded_slots.add(slot_key)
         intents.append(
             MultiLegIntent(
                 intent_id=f"wvrpic-{uuid.uuid4().hex[:10]}",
@@ -252,12 +316,16 @@ class WeeklyVRPCondorStrategy(BaseOptionsStrategy):
                 target_pnl_inr=round(target_pnl_inr, 2),
                 stop_loss_inr=round(stop_loss_inr, 2),
                 reason=(
-                    f"Weekly VRP Condor (VRP={vrp*100:+.1f}%, VIX={bar.iv*100:.1f}%, DTE={dte:.1f}d) "
+                    f"Weekly VRP Condor (TrueVRP={vrp*100:+.1f}%, B76_IV={iv_for_vrp*100:.1f}%, DTE={dte:.1f}d) "
                     f"short {int(short_pe.contract.strike)}PE/{int(short_ce.contract.strike)}CE "
                     f"(credit ~{net_credit_per_unit:.1f}/unit)"
                 ),
                 timestamp=chain.timestamp,
-                metadata={"vrp": round(vrp, 4), "net_credit_per_unit": round(net_credit_per_unit, 2)},
+                metadata={
+                    "slot": slot_label,
+                    "vrp": round(vrp, 4),
+                    "net_credit_per_unit": round(net_credit_per_unit, 2),
+                },
             )
         )
         return intents

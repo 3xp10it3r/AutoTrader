@@ -28,7 +28,6 @@ DEFAULT_INDIA_EVENT_DATES: dict[date, str] = {
     # 2025
     date(2025, 2, 1): "Union Budget 2025",
     date(2025, 2, 7): "RBI MPC Policy",
-    date(2025, 4, 3): "US Tariff Announcement Shock",
     date(2025, 4, 9): "RBI MPC Policy",
     date(2025, 6, 6): "RBI MPC Policy",
     date(2025, 8, 6): "RBI MPC Policy",
