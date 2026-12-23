@@ -14,8 +14,9 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from autotrader import __version__
-from autotrader.backtest.runner import compare_strategies, run_backtest
+from autotrader.backtest.runner import compare_strategies, run_backtest, run_walk_forward
 from autotrader.config import AppConfig, load_config
+from autotrader.data.fetcher import fetch_public_history
 from autotrader.execution.ledger import TradeLedger
 from autotrader.models import Side
 from autotrader.pricing.costs import calculate_option_order_cost
@@ -133,6 +134,35 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "reason": {"type": "string", "description": "Mandatory audit reason for toggle."},
             },
             "required": ["active", "reason"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "fetch_public_history",
+        "description": "Download real NIFTY/SENSEX + India VIX historical OHLCV candles to CSV (no API key needed).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "underlying": {"type": "string", "enum": ["NIFTY", "SENSEX", "BANKNIFTY"]},
+                "interval": {"type": "string", "description": "5m, 15m, 60m, or 1d (default 60m)."},
+                "range_str": {"type": "string", "description": "e.g. 60d, 730d, 5y (default 730d)."},
+                "out_csv": {"type": "string", "description": "Destination CSV path."},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "run_walk_forward",
+        "description": "Run chronological In-Sample (60%) / Out-of-Sample (40%) walk-forward test on a real historical CSV.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "strategy_name": {"type": "string"},
+                "csv_path": {"type": "string"},
+                "train_ratio": {"type": "number", "description": "In-sample fraction (default 0.6)."},
+                "param_overrides": {"type": "object"},
+            },
+            "required": ["strategy_name", "csv_path"],
             "additionalProperties": False,
         },
     },
@@ -261,6 +291,23 @@ class AutoTraderMCPServer:
                 return {"kill_switch_active": ledger.is_kill_switch_active(), "reason": reason}
             finally:
                 ledger.close()
+
+        if name == "fetch_public_history":
+            return fetch_public_history(
+                underlying=str(arguments.get("underlying", "NIFTY")),
+                interval=str(arguments.get("interval", "60m")),
+                range_str=str(arguments.get("range_str", "730d")),
+                out_csv=str(arguments.get("out_csv", "data/nifty_60m_2y.csv")),
+            )
+
+        if name == "run_walk_forward":
+            return run_walk_forward(
+                cfg=self.cfg,
+                strategy_name=str(arguments["strategy_name"]),
+                csv_path=str(arguments["csv_path"]),
+                train_ratio=float(arguments.get("train_ratio", 0.6)),
+                param_overrides=arguments.get("param_overrides"),
+            )
 
         raise ValueError(f"Unknown tool: {name}")
 

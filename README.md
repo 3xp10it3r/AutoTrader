@@ -46,36 +46,47 @@ A safety-first, fully automated Indian options trading framework for **Zerodha K
 
 ---
 
-## Included Baseline Defined-Risk Strategies
+## Included Defined-Risk Strategies & Real-Data Research
 
-Since you are starting without a strategy, `AutoTrader` ships with three transparent, capped-risk templates to backtest, compare, and evolve:
+`AutoTrader` ships with 7 transparent, strictly defined-risk templates (intraday `MIS` and multi-day positional `NRML`) plus an honest 3-year real-data walk-forward study in [docs/RESEARCH_REPORT.md](docs/RESEARCH_REPORT.md):
 
-| Strategy | Regime | Structure | Risk Profile |
-| :--- | :--- | :--- | :--- |
-| `iron_condor` | Range-bound / Theta | Short OTM CE + PE (~0.16Δ) + protective wings | Capped at wing width minus net credit |
-| `orb_debit_spread` | Momentum / Breakout | Opening Range Breakout → Bull Call / Bear Put debit spread | Capped at net debit paid |
-| `vwap_credit_spread` | Trend + Pullback | EMA(9/21) + VWAP aligned Bull Put / Bear Call credit spread | Capped at wing width minus net credit |
+| Strategy | Mode | Regime | Structure | Risk Profile |
+| :--- | :--- | :--- | :--- | :--- |
+| `weekly_vrp_condor` | NRML | Low-trend, VIX > RV | Pre-expiry Iron Condor (no weekend exposure) | Capped at wing width minus credit |
+| `weekly_vrp_spread` | NRML | Trend + VRP | 2-leg Bull Put / Bear Call credit spread | Capped at wing width minus credit |
+| `monthly_vrp_condor` | NRML | Low-gamma monthly | 18–35 DTE Iron Condor, exits by 7 DTE | Capped at wing width minus credit |
+| `swing_trend_debit` | NRML | Breakout + low VIX | Multi-day Bull Call / Bear Put debit spread | Capped at net debit paid |
+| `iron_condor` | MIS | Intraday range | Short OTM CE + PE (~0.16Δ) + protective wings | Capped at wing width minus credit |
+| `orb_debit_spread` | MIS | Intraday breakout | Opening Range Breakout vertical debit spread | Capped at net debit paid |
+| `vwap_credit_spread` | MIS | Intraday trend | EMA(9/21) + VWAP credit spread | Capped at wing width minus credit |
 
 ---
 
-## Quick Start (Zero Risk, Works Offline)
+## Quick Start (Zero Risk, Real NIFTY/SENSEX + India VIX Data)
 
-Requires **Python 3.12+** (zero third-party dependencies needed for backtesting, paper trading, tests, and MCP server).
+Requires **Python 3.12+** (zero third-party dependencies needed for backtesting, historical fetching, paper trading, tests, and MCP server).
 
 ```bash
 # 1. Run tests
-pytest -q
+pytest -v
 
-# 2. Compare all 3 baseline strategies over 60 simulated sessions (with full 2026 Indian F&O costs)
-PYTHONPATH=src python3 -m autotrader.cli compare --days 60
+# 2. Download real 3-year NIFTY 50 & SENSEX + India VIX historical data (no API key needed)
+PYTHONPATH=src python3 -m autotrader.cli fetch-public-history --underlying NIFTY --interval 60m --range 730d --out data/nifty_60m_2y.csv
+PYTHONPATH=src python3 -m autotrader.cli fetch-public-history --underlying NIFTY --interval 5m  --range 60d  --out data/nifty_5m_60d.csv
 
-# 3. Backtest a specific strategy (or pass real 5-minute historical CSV candles via --csv)
-PYTHONPATH=src python3 -m autotrader.cli backtest --strategy iron_condor --days 60
+# 3. Run chronological In-Sample (60%) / Out-of-Sample (40%) walk-forward validation
+PYTHONPATH=src python3 -m autotrader.cli walk-forward --strategy weekly_vrp_condor --csv data/nifty_60m_2y.csv
 
-# 4. Run a full automated PAPER session (persists orders, fills & P&L to data/autotrader.db)
+# 4. Compare all strategies side-by-side on real or synthetic sessions
+PYTHONPATH=src python3 -m autotrader.cli compare --csv data/nifty_5m_60d.csv
+
+# 5. (Optional) Download official candles via Kite Connect v3 once your API token is active
+PYTHONPATH=src python3 -m autotrader.cli fetch-kite-history --token 256265 --from-date 2026-01-01 --to-date 2026-12-23 --interval 5minute --out data/kite_nifty_5m.csv
+
+# 6. Run a full automated PAPER session (persists orders, fills & P&L to data/autotrader.db)
 PYTHONPATH=src python3 -m autotrader.cli paper --strategy iron_condor
 
-# 5. Inspect live system status & SQLite ledger
+# 7. Inspect live system status & SQLite ledger
 PYTHONPATH=src python3 -m autotrader.cli status
 ```
 

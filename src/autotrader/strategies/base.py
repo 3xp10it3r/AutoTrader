@@ -53,6 +53,8 @@ class BaseOptionsStrategy(ABC):
 
     name: str = "base"
     description: str = ""
+    holds_overnight: bool = False
+    expiry_cycle: str = "weekly"
 
     def __init__(
         self,

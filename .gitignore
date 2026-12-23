@@ -6,8 +6,8 @@
 *.key
 
 # Runtime state, databases, audit logs, cached instruments
-data/
-logs/
+/data/
+/logs/
 *.db
 *.db-journal
 *.db-wal

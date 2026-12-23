@@ -5,12 +5,13 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from datetime import datetime
+from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
-from autotrader.backtest.runner import compare_strategies, run_backtest
+from autotrader.backtest.runner import compare_strategies, run_backtest, run_walk_forward
 from autotrader.broker.kite import build_kite_login_url, exchange_kite_request_token
 from autotrader.config import load_config
+from autotrader.data.fetcher import fetch_kite_history, fetch_public_history
 from autotrader.execution.ledger import TradeLedger
 from autotrader.mcp.server import AutoTraderMCPServer
 from autotrader.service.daemon import AutoTraderDaemon
@@ -33,6 +34,25 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("strategies", help="List available defined-risk options strategies")
 
+    p_pub = sub.add_parser(
+        "fetch-public-history",
+        help="Download real NIFTY/SENSEX + India VIX historical OHLCV candles (no API key needed)",
+    )
+    p_pub.add_argument("--underlying", default="NIFTY", help="NIFTY, SENSEX, or BANKNIFTY")
+    p_pub.add_argument("--interval", default="60m", help="5m, 15m, 60m, or 1d")
+    p_pub.add_argument("--range", dest="range_str", default="730d", help="e.g. 60d, 730d, 5y")
+    p_pub.add_argument("--out", default="data/nifty_60m_2y.csv", help="Output CSV path")
+
+    p_kh = sub.add_parser(
+        "fetch-kite-history",
+        help="Download official historical candles via Zerodha Kite Connect v3 API",
+    )
+    p_kh.add_argument("--token", type=int, required=True, help="Kite instrument_token (e.g. 256265 for NIFTY 50)")
+    p_kh.add_argument("--from-date", required=True, help="YYYY-MM-DD")
+    p_kh.add_argument("--to-date", required=True, help="YYYY-MM-DD")
+    p_kh.add_argument("--interval", default="5minute", help="minute, 5minute, 15minute, 60minute, day")
+    p_kh.add_argument("--out", default="data/kite_history.csv", help="Output CSV path")
+
     p_bt = sub.add_parser("backtest", help="Backtest one strategy with 2026 Indian F&O costs")
     p_bt.add_argument("--strategy", default=None, help="Strategy name")
     p_bt.add_argument("--days", type=int, default=30, help="Number of synthetic sessions")
@@ -43,6 +63,14 @@ def main(argv: list[str] | None = None) -> int:
     p_cmp.add_argument("--days", type=int, default=30)
     p_cmp.add_argument("--seed", type=int, default=42)
     p_cmp.add_argument("--csv", default=None)
+
+    p_wf = sub.add_parser(
+        "walk-forward",
+        help="Run chronological In-Sample / Out-of-Sample walk-forward test on real CSV data",
+    )
+    p_wf.add_argument("--strategy", required=True, help="Strategy name")
+    p_wf.add_argument("--csv", required=True, help="Path to real historical CSV")
+    p_wf.add_argument("--train-ratio", type=float, default=0.6, help="In-sample fraction (default 0.6)")
 
     p_paper = sub.add_parser("paper", help="Run a simulated automated PAPER trading session")
     p_paper.add_argument("--strategy", default=None)
@@ -74,6 +102,30 @@ def main(argv: list[str] | None = None) -> int:
         _print_json(list_strategies())
         return 0
 
+    if args.command == "fetch-public-history":
+        _print_json(
+            fetch_public_history(
+                underlying=args.underlying,
+                interval=args.interval,
+                range_str=args.range_str,
+                out_csv=args.out,
+            )
+        )
+        return 0
+
+    if args.command == "fetch-kite-history":
+        _print_json(
+            fetch_kite_history(
+                cfg=cfg,
+                instrument_token=args.token,
+                from_date=date.fromisoformat(args.from_date),
+                to_date=date.fromisoformat(args.to_date),
+                interval=args.interval,
+                out_csv=args.out,
+            )
+        )
+        return 0
+
     if args.command == "backtest":
         report = run_backtest(
             cfg=cfg,
@@ -88,6 +140,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "compare":
         reports = compare_strategies(cfg=cfg, num_days=args.days, seed=args.seed, csv_path=args.csv)
         _print_json([r.summary_dict() for r in reports])
+        return 0
+
+    if args.command == "walk-forward":
+        _print_json(
+            run_walk_forward(
+                cfg=cfg,
+                strategy_name=args.strategy,
+                csv_path=args.csv,
+                train_ratio=args.train_ratio,
+            )
+        )
         return 0
 
     if args.command == "paper":

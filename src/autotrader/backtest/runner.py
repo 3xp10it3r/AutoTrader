@@ -10,6 +10,7 @@ from typing import Any
 
 from autotrader.broker.paper import PaperBroker
 from autotrader.config import AppConfig
+from autotrader.data.instruments import next_monthly_expiry
 from autotrader.data.market_sim import (
     build_option_chain_from_bar,
     generate_synthetic_sessions,
@@ -95,23 +96,39 @@ def run_backtest(
             session_chains = prebuilt_chains[s_idx] if prebuilt_chains is not None else None
 
             for b_idx, bar in enumerate(session_bars):
-                if session_chains is not None:
+                active_expiry = engine.open_structures[0].expiry if engine.open_structures else None
+                target_expiry = active_expiry
+                if target_expiry is None and strategy.expiry_cycle == "monthly":
+                    target_expiry = next_monthly_expiry(
+                        bar.timestamp.date(), underlying=cfg.market.underlying, min_dte_days=14
+                    )
+                open_strikes = (
+                    {leg.contract.strike for s in engine.open_structures for leg in s.legs}
+                    if engine.open_structures
+                    else None
+                )
+                if session_chains is not None and target_expiry is None:
                     chain = session_chains[b_idx]
                 else:
                     chain = build_option_chain_from_bar(
                         bar=bar,
                         underlying=cfg.market.underlying,
+                        expiry=target_expiry,
                         lot_size=cfg.market.lot_size,
                         strike_step=cfg.market.strike_step,
                         exchange=cfg.market.exchange,
+                        num_strikes_each_side=24 if strategy.expiry_cycle == "monthly" else 12,
+                        extra_strikes=open_strikes,
                     )
                 broker.update_chain(chain)
 
-                # Enforce daily loss circuit breaker on open MTM intraday
+                # Enforce daily loss circuit breaker on open MTM intraday (for MIS strategies)
                 daily_realized = ledger.daily_summary(bar.timestamp.date())["net_pnl_inr"]
                 open_mtm = sum(s.mark_to_market(chain) for s in engine.open_structures)
-                if engine.open_structures and (
-                    daily_realized + open_mtm <= -cfg.effective_max_daily_loss()
+                if (
+                    not strategy.holds_overnight
+                    and engine.open_structures
+                    and (daily_realized + open_mtm <= -cfg.effective_max_daily_loss())
                 ):
                     reports = engine.emergency_flatten_all(
                         chain=chain,
@@ -121,7 +138,6 @@ def run_backtest(
                     for rep in reports:
                         if rep.closed_trade:
                             closed_trades.append(rep.closed_trade)
-                    # Reset kill switch for the *next* simulated trading day only
                     continue
 
                 intents = strategy.evaluate(bar, chain, engine.open_structures)
@@ -132,16 +148,28 @@ def run_backtest(
                     elif rep.closed_trade is not None:
                         closed_trades.append(rep.closed_trade)
 
-            # Guarantee flat EOD in case last bar was missed
+            # Force flat EOD for MIS strategies, OR on expiry day / final backtest session for NRML
+            is_last_session = s_idx == len(sessions) - 1
             if engine.open_structures:
                 last_chain = broker.get_option_chain()
                 for s in list(engine.open_structures):
-                    exit_intent = strategy.build_exit_intent(s, last_chain, "EOD_FORCE_SQUARE_OFF")
-                    rep = engine.execute_intent(
-                        exit_intent, chain=last_chain, now=last_chain.timestamp
+                    must_close = (
+                        (not strategy.holds_overnight)
+                        or (last_chain.timestamp.date() >= s.expiry)
+                        or is_last_session
                     )
-                    if rep.closed_trade:
-                        closed_trades.append(rep.closed_trade)
+                    if must_close:
+                        reason = (
+                            "EXPIRY_DAY_SQUARE_OFF"
+                            if strategy.holds_overnight and last_chain.timestamp.date() >= s.expiry
+                            else "EOD_FORCE_SQUARE_OFF"
+                        )
+                        exit_intent = strategy.build_exit_intent(s, last_chain, reason)
+                        rep = engine.execute_intent(
+                            exit_intent, chain=last_chain, now=last_chain.timestamp
+                        )
+                        if rep.closed_trade:
+                            closed_trades.append(rep.closed_trade)
 
             # Clear simulated intraday kill switch before next session
             if ledger.is_kill_switch_active():
@@ -194,6 +222,47 @@ def compare_strategies(
     ]
     reports.sort(key=lambda r: r.net_pnl_inr, reverse=True)
     return reports
+
+
+def run_walk_forward(
+    cfg: AppConfig,
+    strategy_name: str,
+    csv_path: str | Path,
+    train_ratio: float = 0.6,
+    param_overrides: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Chronologically split historical sessions into In-Sample (train) and Out-of-Sample (test)."""
+    sessions = load_underlying_bars_csv(csv_path)
+    if len(sessions) < 10:
+        raise ValueError(f"Need at least 10 trading sessions for walk-forward, got {len(sessions)}")
+
+    split_idx = max(5, min(len(sessions) - 5, int(len(sessions) * train_ratio)))
+    is_sessions = sessions[:split_idx]
+    oos_sessions = sessions[split_idx:]
+
+    is_report = run_backtest(
+        cfg, strategy_name=strategy_name, sessions=is_sessions, param_overrides=param_overrides
+    )
+    oos_report = run_backtest(
+        cfg, strategy_name=strategy_name, sessions=oos_sessions, param_overrides=param_overrides
+    )
+
+    is_start = is_sessions[0][0].timestamp.date().isoformat()
+    is_end = is_sessions[-1][-1].timestamp.date().isoformat()
+    oos_start = oos_sessions[0][0].timestamp.date().isoformat()
+    oos_end = oos_sessions[-1][-1].timestamp.date().isoformat()
+
+    return {
+        "strategy_name": strategy_name,
+        "underlying": cfg.market.underlying,
+        "csv_path": str(csv_path),
+        "in_sample_period": f"{is_start} to {is_end}",
+        "out_of_sample_period": f"{oos_start} to {oos_end}",
+        "in_sample": is_report.summary_dict(),
+        "out_of_sample": oos_report.summary_dict(),
+        "oos_positive_net_pnl": oos_report.net_pnl_inr > 0,
+        "oos_profit_factor_gt_1_2": oos_report.profit_factor >= 1.2,
+    }
 
 
 def _compile_report(

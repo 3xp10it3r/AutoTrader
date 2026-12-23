@@ -32,6 +32,8 @@ def test_mcp_server_protocol_and_tools(tmp_path: Path) -> None:
         "get_ledger_report",
         "run_paper_session",
         "set_kill_switch",
+        "fetch_public_history",
+        "run_walk_forward",
     }.issubset(tool_names)
     # Must NOT expose raw place_live_order to the LLM
     assert "place_live_order" not in tool_names

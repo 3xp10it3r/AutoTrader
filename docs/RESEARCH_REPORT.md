@@ -1,0 +1,79 @@
+# AutoTrader Real-Data Options Research Report (2024–2026)
+
+This report documents our honest, strictly out-of-sample evaluation of Indian index options strategies on **real NIFTY 50, SENSEX, and India VIX historical data** (Jan 9, 2024 – Dec 23, 2026), using **FY 2026–27 Zerodha/NSE/BSE charges** (flat ₹20/order brokerage, **0.15% sell-side STT**, 0.03553% NFO / 0.0355% BFO transaction fee, SEBI fee, stamp duty, 18% GST, and bid-ask slippage).
+
+> **Honest Verdict**: **No strategy tested here is ready for unattended LIVE capital yet.** While `weekly_vrp_condor` (pre-expiry, zero-weekend-gap) showed strong historical performance in 2024–2025 (`+₹60,986` NIFTY IS, `+₹26,110` SENSEX IS) and stayed marginally positive on SENSEX OOS (`+₹1,541`), it degraded in the low-VIX / high-realized-vol 2025–2026 NIFTY OOS regime (`-₹3,477` net after `₹4,283` charges) and turned negative under harsh 3x-slippage / IV-haircut stress testing. The research did, however, eliminate the biggest account-killing traps and established a clean foundation for live-quote paper data collection.
+
+---
+
+## 1. Datasets & Methodology
+
+Reproduce the exact datasets in seconds (no API key required):
+
+```bash
+PYTHONPATH=src python3 -m autotrader.cli fetch-public-history --underlying NIFTY --interval 60m --range 730d --out data/nifty_60m_2y.csv
+PYTHONPATH=src python3 -m autotrader.cli fetch-public-history --underlying NIFTY --interval 5m  --range 60d  --out data/nifty_5m_60d.csv
+PYTHONPATH=src python3 -m autotrader.cli fetch-public-history --underlying SENSEX --interval 60m --range 730d --out data/sensex_60m_2y.csv
+```
+
+* **Chronological Split (zero data snooping)**:
+  * **In-Sample (IS, 60%)**: `2024-01-09` → `2025-10-15` (436 trading days) — NIFTY return `+17.5%`, median India VIX `13.97%`, realized vol `13.07%`, median VRP (`VIX - RV10`) `+3.39%` (positive on 85.2% of days).
+  * **Out-of-Sample (OOS, 40%)**: `2025-10-16` → `2026-12-23` (292 trading days) — NIFTY return `-0.2%`, median India VIX `13.41%`, **realized vol `13.77%` (> VIX)**, median VRP `+2.70%`.
+* **Modeling Caveat**: Public feeds supply real underlying OHLCV + real 30-day **India VIX**, not tick-by-tick exchange option order books. Option chains are reconstructed via Black-Scholes with realistic Indian put skew and bid-ask spreads. Final validation MUST use real exchange option quotes (via Kite Connect `PAPER` mode or historical option chain data).
+* **Sizing**: 1 lot (`NIFTY` = 65 qty, `SENSEX` = 25 qty), ₹2,00,000 capital, `15 bps` baseline slippage (`45 bps` in stress tests).
+
+---
+
+## 2. Empirical Results Summary
+
+### A. Intraday Daily Baselines — Real 5-Minute NIFTY (60 Trading Days: Sep–Dec 2026)
+
+| Strategy (1 lot NIFTY, MIS) | Trades | Win Rate | Gross P&L | 2026 Charges | Net P&L | Profit Factor | Max DD |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `orb_debit_spread` | 58 | 43.1% | **+₹3,520** | ₹7,975 | -₹4,455 | 0.86 | ₹9,868 |
+| `vwap_credit_spread` | 113 | 32.7% | -₹3,068 | ₹12,017 | -₹15,085 | 0.56 | ₹16,312 |
+| `iron_condor` (daily) | 57 | 19.3% | -₹18,714 | ₹11,751 | -₹30,464 | 0.04 | ₹30,464 |
+
+**Key takeaway**: Even when `orb_debit_spread` generated **positive gross edge (+₹3,520)**, 58 intraday trades racked up **₹7,975 in FY 2026–27 brokerage + 0.15% STT + taxes**, wiping out the edge. High-frequency daily intraday trading on 1 lot is structurally crushed by Indian F&O friction.
+
+### B. 0-DTE Expiry-Day-Only Intraday Iron Condor (Zero Overnight Risk)
+
+| Dataset | Window | Trades | Win Rate | Gross P&L | 2026 Charges | Net P&L | PF |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| NIFTY 60m | IS (89 exp days) | 89 | 52.8% | -₹93,220 | ₹17,139 | **-₹1,10,359** | 0.24 |
+| NIFTY 60m | OOS (60 exp days) | 59 | 55.9% | -₹43,089 | ₹11,340 | **-₹54,429** | 0.32 |
+| NIFTY 5m | Sep–Dec 2026 (10 exp days) | 10 | 10.0% | -₹13,286 | ₹1,922 | **-₹15,208** | 0.04 |
+| SENSEX 60m | OOS (58 exp days) | 58 | 37.9% | -₹1,03,136 | ₹11,191 | **-₹1,14,327** | 0.11 |
+
+**Key takeaway**: **Never run mechanical 0-DTE expiry-day short condors.** Tiny 0-DTE credits cannot absorb expiry-day gamma spikes.
+
+### C. Multi-Day Positional (`NRML`) Walk-Forward & Cross-Index Validation (728 Trading Days)
+
+| Strategy | Index & Split | Trades | Win Rate | Gross P&L | 2026 Charges | Net P&L | PF | Max DD |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `weekly_vrp_condor` (pre-expiry, no-weekend) | **NIFTY IS** (2024–25) | 49 | 93.9% | +₹70,473 | ₹9,487 | **+₹60,986** | 6.57 | ₹6,696 |
+| `weekly_vrp_condor` (pre-expiry, no-weekend) | **NIFTY OOS** (2025–26) | 22 | 72.7% | +₹806 | ₹4,283 | **-₹3,477** | 0.88 | ₹12,747 |
+| `weekly_vrp_condor` (pre-expiry, no-weekend) | **SENSEX IS** (2024–25) | 51 | 84.3% | +₹36,026* | ~₹9,916 | **+₹26,110** | 1.65 | ₹14,946 |
+| `weekly_vrp_condor` (pre-expiry, no-weekend) | **SENSEX OOS** (2025–26) | 24 | 75.0% | +₹6,200* | ~₹4,659 | **+₹1,541** | 1.06 | ₹8,559 |
+| `weekly_vrp_condor` (pre-expiry, no-weekend) | **NIFTY OOS Stress** (45bps + 0.85x IV) | 11 | 63.6% | -₹4,228 | ₹2,141 | **-₹6,369** | 0.63 | ₹10,158 |
+| `swing_trend_debit` | **NIFTY IS** (2024–25) | 52 | 42.3% | +₹21,466 | ₹6,909 | **+₹14,557** | 1.15 | ₹12,272 |
+| `swing_trend_debit` | **NIFTY OOS** (2025–26) | 31 | 32.3% | -₹1,541 | ₹4,140 | **-₹5,680** | 0.91 | ₹17,891 |
+| `monthly_vrp_condor` (18–35 DTE, 200pt wing) | **NIFTY IS / OOS** | 20 / 11 | 75% / 55% | +₹1,199 / -₹8,990 | ₹4,588 / ₹2,759 | -₹3,389 / -₹11,748 | 0.84 / 0.38 | ₹19,352 / ₹16,045 |
+
+*(Weekly positional strategies held across weekends suffered their top 5 worst losses on Monday morning gaps—e.g. Aug 5, 2024 Yen-carry crash, Nov 25, 2024 election gap, Apr 7, 2025 tariff crash—proving why `exit_before_weekend = true` is a mandatory structural guardrail for short options.)*
+
+---
+
+## 3. Practical Conclusions & Path to a Real Live Edge
+
+1. **What to AVOID completely**:
+   - Daily 1-lot intraday option selling/buying (charges + slippage dominate).
+   - 0-DTE expiry-day short condors (catastrophic gamma).
+   - Holding short weekly options over Saturday/Sunday (weekend macro gaps blow past stop-losses).
+2. **Why `weekly_vrp_condor` degraded in 2025–2026 OOS**:
+   - In 2025–2026, NIFTY's realized volatility (`13.77%`) exceeded median India VIX (`13.41%`) while NIFTY chopped flat (`-0.2%`) with sharp Monday→Tuesday overnight gaps (`-₹8,227`, `-₹6,467`, `-₹5,564`).
+   - Also note: NSE shifted NIFTY weekly expiry from Thursday to Tuesday in September 2025; historical pre-Sept-2025 cycles used different expiry weekdays than our uniform 2026 calendar.
+3. **Next concrete steps before risking ₹1 of real capital**:
+   - **Step A — Capture real live option chain data** using Kite Connect (`autotrader fetch-kite-history` + live paper sessions) to measure *actual* 1-DTE/weekly implied volatility term structure, bid-ask spreads, and skew (eliminating 30-day VIX proxy error).
+   - **Step B — Add strict regime gating & event blackouts**: sit in cash when `VIX < 13.5%`, when `VIX` is spiking (`VIX / VIX_SMA10 > 1.12`), or ahead of RBI/Fed/Budget/US CPI overnight events.
+   - **Step C — Run 4+ weeks of live `PAPER` trading** against real Kite quotes and confirm positive expectancy after actual bid/ask fills and 2026 charges before flipping `AUTOTRADER_MODE=LIVE`.

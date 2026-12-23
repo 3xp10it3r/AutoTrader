@@ -79,6 +79,49 @@ wing_width_points = 150
 stop_loss_multiple = 1.5
 target_profit_pct = 0.50
 
+[strategy.weekly_vrp_condor]
+short_delta = 0.16
+wing_width_points = 200
+min_vrp = 0.02
+min_vix = 0.10
+max_vix = 0.24
+max_trend_dist_pct = 0.025
+target_profit_pct = 0.55
+stop_loss_multiple = 1.5
+exit_before_weekend = true
+pre_expiry_only = true
+
+[strategy.weekly_vrp_spread]
+short_delta = 0.22
+wing_width_points = 200
+min_vrp = 0.015
+min_vix = 0.10
+max_vix = 0.24
+target_profit_pct = 0.60
+stop_loss_multiple = 1.75
+allow_bear_calls = true
+exit_before_weekend = true
+
+[strategy.monthly_vrp_condor]
+short_delta = 0.16
+wing_width_points = 200
+min_vrp = 0.01
+min_vix = 0.10
+max_vix = 0.26
+exit_dte_days = 7.0
+target_profit_pct = 0.50
+stop_loss_multiple = 1.5
+
+[strategy.swing_trend_debit]
+breakout_days = 10
+ema_fast_days = 10
+ema_slow_days = 25
+spread_width_points = 200
+max_vix = 0.19
+target_profit_pct = 0.65
+stop_loss_pct = 0.45
+allow_bear_puts = true
+
 [execution]
 # Poll interval in seconds for daemon loop
 poll_interval_seconds = 5

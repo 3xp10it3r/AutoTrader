@@ -8,13 +8,21 @@ from autotrader.config import AppConfig
 from autotrader.models import ProductType
 from autotrader.strategies.base import BaseOptionsStrategy
 from autotrader.strategies.iron_condor import IronCondorStrategy
+from autotrader.strategies.monthly_vrp_condor import MonthlyVRPCondorStrategy
 from autotrader.strategies.orb_debit_spread import ORBDebitSpreadStrategy
+from autotrader.strategies.swing_trend_debit import SwingTrendDebitStrategy
 from autotrader.strategies.vwap_credit_spread import VWAPCreditSpreadStrategy
+from autotrader.strategies.weekly_vrp_condor import WeeklyVRPCondorStrategy
+from autotrader.strategies.weekly_vrp_spread import WeeklyVRPSpreadStrategy
 
 STRATEGY_CLASSES: dict[str, type[BaseOptionsStrategy]] = {
     IronCondorStrategy.name: IronCondorStrategy,
     ORBDebitSpreadStrategy.name: ORBDebitSpreadStrategy,
     VWAPCreditSpreadStrategy.name: VWAPCreditSpreadStrategy,
+    WeeklyVRPSpreadStrategy.name: WeeklyVRPSpreadStrategy,
+    WeeklyVRPCondorStrategy.name: WeeklyVRPCondorStrategy,
+    MonthlyVRPCondorStrategy.name: MonthlyVRPCondorStrategy,
+    SwingTrendDebitStrategy.name: SwingTrendDebitStrategy,
 }
 
 
